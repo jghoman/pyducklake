@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 import duckdb
 import pyarrow as pa
 
-from pyducklake.expressions import AlwaysFalse, AlwaysTrue, BooleanExpression
+from pyducklake.expressions import AlwaysFalse, AlwaysTrue, BooleanExpression, format_timestamp_literal
 from pyducklake.partitioning import PartitionSpec
 from pyducklake.schema import Schema
 from pyducklake.snapshot import Snapshot
@@ -814,9 +814,10 @@ class Table:
 
         # Build bound arguments
         if start_time is not None:
-            start_arg = f"'{start_time.strftime('%Y-%m-%d %H:%M:%S.%f')}'::TIMESTAMP"
+            # DuckLake takes TIMESTAMPTZ bounds. Casting to TIMESTAMP first drops the offset.
+            start_arg = f"{format_timestamp_literal(start_time)}::TIMESTAMPTZ"
             if end_time is not None:
-                end_arg = f"'{end_time.strftime('%Y-%m-%d %H:%M:%S.%f')}'::TIMESTAMP"
+                end_arg = f"{format_timestamp_literal(end_time)}::TIMESTAMPTZ"
             else:
                 end_arg = "CURRENT_TIMESTAMP"
         else:

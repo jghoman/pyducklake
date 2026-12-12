@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import duckdb
 import pyarrow as pa
 
-from pyducklake.expressions import AlwaysTrue, And, BooleanExpression
+from pyducklake.expressions import AlwaysTrue, And, BooleanExpression, format_timestamp_literal
 
 if TYPE_CHECKING:
     import pandas as pd  # type: ignore[import-untyped]
@@ -250,8 +250,7 @@ class DataScan:
         if self._snapshot_id is not None:
             return f"{fqn} AT (VERSION => {self._snapshot_id})"
         if self._timestamp is not None:
-            ts_str = self._timestamp.strftime("%Y-%m-%d %H:%M:%S.%f")
-            return f"{fqn} AT (TIMESTAMP => '{ts_str}')"
+            return f"{fqn} AT (TIMESTAMP => {format_timestamp_literal(self._timestamp)})"
         return fqn
 
     def _append_where(self, sql: str) -> str:

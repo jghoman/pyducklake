@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import duckdb
@@ -245,6 +245,15 @@ def test_scan_with_timestamp(catalog: Catalog) -> None:
     # Time travel to timestamp should have 1 row
     result = table.scan().with_timestamp(ts_after_first).to_arrow()
     assert result.num_rows == 1
+
+
+def test_scan_with_aware_timestamp(catalog: Catalog, table_with_data: Table) -> None:
+    catalog.connection.execute("SET TimeZone = 'UTC'")
+    snapshot = table_with_data.current_snapshot()
+    assert snapshot is not None
+    ts = snapshot.timestamp.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    catalog.connection.execute(f"INSERT INTO {table_with_data.fully_qualified_name} VALUES (4, 'dan', 40)")
+    assert table_with_data.scan().with_timestamp(ts).count() == 3
 
 
 def test_scan_with_snapshot_then_timestamp_uses_timestamp(catalog: Catalog) -> None:

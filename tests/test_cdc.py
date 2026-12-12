@@ -219,6 +219,19 @@ def test_table_insertions_column_projection(table: Table) -> None:
     assert "name" not in cols
 
 
+def test_change_projection_preserves_schema_for_an_empty_result(table: Table) -> None:
+    start = table.current_snapshot()
+    assert start is not None
+    table.append(_make_arrow_table([1, 2], [None, "bob"]))
+    columns = ["name", "id"]
+    data = table.table_changes(start.snapshot_id, columns=columns).to_arrow()
+    empty = table.table_changes(start.snapshot_id, columns=columns, filter_expr="id < 0").to_arrow()
+    assert data.column_names == ["snapshot_id", "rowid", "change_type", "name", "id"]
+    assert data.column("name").null_count == 1
+    assert empty.num_rows == 0
+    assert empty.schema == data.schema
+
+
 # ---------------------------------------------------------------------------
 # 15-16: Predicate pushdown
 # ---------------------------------------------------------------------------
@@ -524,10 +537,6 @@ def test_cdc_after_upsert(table: Table) -> None:
     assert "insert" in change_types
 
 
-@pytest.mark.xfail(
-    reason="CURRENT_TIMESTAMP not supported as ducklake table function parameter — source bug",
-    strict=True,
-)
 def test_table_changes_end_time_none(table: Table) -> None:
     """Call table_changes(start_time=ts) without end_time; defaults to current."""
     snap_start = table.current_snapshot()
@@ -535,10 +544,11 @@ def test_table_changes_end_time_none(table: Table) -> None:
     start_time = snap_start.timestamp
 
     table.append(_make_arrow_table([1, 2], ["alice", "bob"]))
+    table.delete("id = 1")
 
     result = table.table_changes(start_time=start_time)
-    assert result.num_rows >= 2
-    assert "change_type" in result.column_names
+    assert sorted(result.inserts().column("id").to_pylist()) == [1, 2]
+    assert result.deletes().column("id").to_pylist() == [1]
 
 
 def test_table_changes_end_snapshot_only_raises(table: Table) -> None:

@@ -818,7 +818,8 @@ class Table:
             if end_time is not None:
                 end_arg = f"'{end_time.strftime('%Y-%m-%d %H:%M:%S.%f')}'::TIMESTAMP"
             else:
-                end_arg = "CURRENT_TIMESTAMP"
+                # ducklake_table_changes binds bare CURRENT_TIMESTAMP as a column reference.
+                end_arg = "now()"
         else:
             assert start_snapshot is not None  # validated above
             start_arg = f"{start_snapshot}::BIGINT"
@@ -845,12 +846,8 @@ class Table:
         if filter_expr is not None:
             sql += f" WHERE {filter_expr}"
 
-        result: Any = self._catalog.connection.execute(sql)
-        arrow_obj: Any = result.arrow()
-        if isinstance(arrow_obj, pa.Table):
-            return arrow_obj
-        tbl: pa.Table = arrow_obj.read_all()
-        return tbl
+        result: pa.Table = self._catalog.connection.sql(sql).to_arrow_table()
+        return result
 
     # -- Schema Evolution ------------------------------------------------------
 

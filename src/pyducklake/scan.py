@@ -144,9 +144,8 @@ class DataScan:
 
     def to_arrow(self) -> pa.Table:
         """Execute scan and return PyArrow Table."""
-        sql = self._build_sql()
-        result = self._table.catalog.connection.execute(sql)
-        return result.fetch_arrow_table()
+        result: pa.Table = self.to_duckdb().to_arrow_table()
+        return result
 
     def to_pandas(self) -> pd.DataFrame:
         """Execute scan and return pandas DataFrame.
@@ -171,9 +170,8 @@ class DataScan:
 
     def to_arrow_batch_reader(self) -> pa.RecordBatchReader:
         """Execute scan and return a streaming Arrow RecordBatchReader."""
-        sql = self._build_sql()
-        result = self._table.catalog.connection.execute(sql)
-        return result.fetch_record_batch()
+        result: pa.RecordBatchReader = self.to_duckdb().to_arrow_reader()
+        return result
 
     def to_polars(self) -> pl.DataFrame:
         """Execute scan and return a Polars DataFrame.

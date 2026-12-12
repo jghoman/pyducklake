@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal
 
+import duckdb
 import pytest
 
 from pyducklake.expressions import (
@@ -451,13 +453,33 @@ class TestFormatValueFallback:
         assert _format_value(-1.5) == "-1.5"
 
 
+class TestTypedFilterValues:
+    @pytest.mark.parametrize(
+        "value",
+        [
+            datetime.time(12, 30, 1, 234567),
+            datetime.time(9, 0, tzinfo=datetime.UTC),
+            b"binary data",
+            bytearray(b"\x00'\xff"),
+            b"",
+            Decimal("123456789012345678.123456"),
+            Decimal("1E-9"),
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ],
+    )
+    def test_matches_bound_value(self, value: object) -> None:
+        sql = EqualTo("x", value).to_sql()
+        with duckdb.connect() as conn:
+            assert conn.execute(f"SELECT {sql} FROM (SELECT ? AS x)", [value]).fetchone() == (True,)
+
+    def test_nonfinite_decimal(self) -> None:
+        with pytest.raises(ValueError, match="finite"):
+            EqualTo("x", Decimal("NaN")).to_sql()
+
+
 class TestFormatValueUnsupportedTypes:
-    def test_format_value_bytes_raises_typeerror(self) -> None:
-        from pyducklake.expressions import _format_value
-
-        with pytest.raises(TypeError, match="Unsupported type"):
-            _format_value(b"binary data")
-
     def test_format_value_list_raises_typeerror(self) -> None:
         from pyducklake.expressions import _format_value
 

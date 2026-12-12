@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from datetime import UTC
 from pathlib import Path
 
 import pyarrow as pa
@@ -389,23 +388,18 @@ def test_inspect_files_encryption_key_set_encrypted(tmp_path: Path) -> None:
 
 def test_inspect_files_with_snapshot_time(table: Table) -> None:
     """files(snapshot_time=...) returns files at that timestamp."""
-    import time
+    ids = list(range(1000))
+    table.append(_make_arrow_table(ids, ["a"] * len(ids)))
+    first = table.current_snapshot()
+    assert first is not None
+    original = table.inspect().files()
+    assert original.num_rows > 0
 
-    table.append(_make_arrow_table([1], ["a"]))
-
-    # Wait so the next snapshot has a distinct timestamp
-    time.sleep(1.1)
-
-    table.append(_make_arrow_table([2], ["b"]))
-
-    # Use a timestamp slightly in the future to ensure it captures current state
-    from datetime import datetime, timedelta
-
-    now = datetime.now(tz=UTC) + timedelta(seconds=5)
-    ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
-
-    result = table.inspect().files(snapshot_time=ts_str)
+    table.append(_make_arrow_table(list(range(1000, 2000)), ["b"] * len(ids)))
+    assert table.inspect().files().num_rows > original.num_rows
+    result = table.inspect().files(snapshot_time=first.timestamp.isoformat(sep=" "))
     assert isinstance(result, pa.Table)
+    assert sorted(result.column("data_file").to_pylist()) == sorted(original.column("data_file").to_pylist())
 
 
 def test_inspect_files_snapshot_id_and_time_raises(table: Table) -> None:

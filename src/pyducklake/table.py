@@ -846,12 +846,8 @@ class Table:
         if filter_expr is not None:
             sql += f" WHERE {filter_expr}"
 
-        result: Any = self._catalog.connection.execute(sql)
-        arrow_obj: Any = result.arrow()
-        if isinstance(arrow_obj, pa.Table):
-            return arrow_obj
-        tbl: pa.Table = arrow_obj.read_all()
-        return tbl
+        result: pa.Table = self._catalog.connection.sql(sql).to_arrow_table()
+        return result
 
     # -- Schema Evolution ------------------------------------------------------
 

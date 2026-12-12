@@ -219,6 +219,19 @@ def test_table_insertions_column_projection(table: Table) -> None:
     assert "name" not in cols
 
 
+def test_change_projection_preserves_schema_for_an_empty_result(table: Table) -> None:
+    start = table.current_snapshot()
+    assert start is not None
+    table.append(_make_arrow_table([1, 2], [None, "bob"]))
+    columns = ["name", "id"]
+    data = table.table_changes(start.snapshot_id, columns=columns).to_arrow()
+    empty = table.table_changes(start.snapshot_id, columns=columns, filter_expr="id < 0").to_arrow()
+    assert data.column_names == ["snapshot_id", "rowid", "change_type", "name", "id"]
+    assert data.column("name").null_count == 1
+    assert empty.num_rows == 0
+    assert empty.schema == data.schema
+
+
 # ---------------------------------------------------------------------------
 # 15-16: Predicate pushdown
 # ---------------------------------------------------------------------------

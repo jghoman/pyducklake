@@ -524,10 +524,6 @@ def test_cdc_after_upsert(table: Table) -> None:
     assert "insert" in change_types
 
 
-@pytest.mark.xfail(
-    reason="CURRENT_TIMESTAMP not supported as ducklake table function parameter — source bug",
-    strict=True,
-)
 def test_table_changes_end_time_none(table: Table) -> None:
     """Call table_changes(start_time=ts) without end_time; defaults to current."""
     snap_start = table.current_snapshot()
@@ -535,10 +531,11 @@ def test_table_changes_end_time_none(table: Table) -> None:
     start_time = snap_start.timestamp
 
     table.append(_make_arrow_table([1, 2], ["alice", "bob"]))
+    table.delete("id = 1")
 
     result = table.table_changes(start_time=start_time)
-    assert result.num_rows >= 2
-    assert "change_type" in result.column_names
+    assert sorted(result.inserts().column("id").to_pylist()) == [1, 2]
+    assert result.deletes().column("id").to_pylist() == [1]
 
 
 def test_table_changes_end_snapshot_only_raises(table: Table) -> None:

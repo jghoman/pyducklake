@@ -182,19 +182,51 @@ def _parse_profile(raw_profile: Any) -> Mapping[str, Any] | None:
     return None
 
 
-def _redact_profile(profile: Mapping[str, Any], *, fields: frozenset[str]) -> dict[str, Any]:
+def _grouped_metrics(profile: Mapping[str, Any]) -> dict[str, Any]:
+    """Map DuckDB 2's grouped query metrics to the existing log fields."""
+
+    def metric(section: str, key: str) -> Any:
+        group = profile.get(section)
+        return cast(Mapping[str, Any], group).get(key) if isinstance(group, Mapping) else None
+
+    return {
+        "latency": metric("query", "total_time"),
+        "cpu_time": metric("query", "cpu_time"),
+        "cumulative_rows_scanned": metric("query", "total_rows_scanned"),
+        "total_bytes_read": metric("io", "total_bytes_read"),
+        "total_bytes_written": metric("io", "total_bytes_written"),
+        "total_memory_allocated": metric("system", "total_memory_allocated"),
+        "system_peak_buffer_memory": metric("system", "peak_buffer_memory"),
+        "system_peak_temp_dir_size": metric("system", "peak_temp_dir_size"),
+        "blocked_thread_time": metric("system", "blocked_thread_time"),
+        "children": profile.get("operator"),
+    }
+
+
+def _redact_profile(profile: Mapping[str, Any], *, fields: frozenset[str], grouped: bool = False) -> dict[str, Any]:
     """Keep fixed timing/memory fields while dropping SQL and operator metadata."""
+    if fields is _ROOT_FIELDS and isinstance(profile.get("query"), Mapping):
+        grouped = True
+        profile = _grouped_metrics(profile)
+    elif grouped:
+        profile = {
+            "operator_name": profile.get("name"),
+            "operator_type": profile.get("type"),
+            "operator_timing": profile.get("timing"),
+            "operator_rows_scanned": profile.get("rows_scanned"),
+            "children": profile.get("children"),
+        }
     redacted: dict[str, Any] = {}
     for field in fields:
         value = profile.get(field)
         if field == "children":
-            redacted[field] = _redact_children(value)
+            redacted[field] = _redact_children(value, grouped=grouped)
         elif value is None or isinstance(value, str | int | float | bool):
             redacted[field] = value
     return redacted
 
 
-def _redact_children(value: Any) -> list[dict[str, Any]]:
+def _redact_children(value: Any, *, grouped: bool) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
 
@@ -202,5 +234,5 @@ def _redact_children(value: Any) -> list[dict[str, Any]]:
     items = cast(list[object], value)
     for child in items:
         if isinstance(child, Mapping):
-            children.append(_redact_profile(cast(Mapping[str, Any], child), fields=_OPERATOR_FIELDS))
+            children.append(_redact_profile(cast(Mapping[str, Any], child), fields=_OPERATOR_FIELDS, grouped=grouped))
     return children

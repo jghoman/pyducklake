@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pyarrow as pa
@@ -170,6 +170,23 @@ def test_table_insertions_timestamp_bounds(table: Table) -> None:
 
     result = table.table_insertions(start_time=start_time, end_time=end_time)
     assert result.num_rows == 2
+
+
+def test_table_insertions_with_aware_bounds(catalog: Catalog, table: Table) -> None:
+    catalog.connection.execute("SET TimeZone = 'UTC'")
+    start = table.current_snapshot()
+    assert start is not None
+    table.append(_make_arrow_table([1], ["alice"]))
+    end = table.current_snapshot()
+    assert end is not None
+    table.append(_make_arrow_table([2], ["bob"]))
+
+    offset = timezone(timedelta(hours=5, minutes=30))
+    result = table.table_insertions(
+        start_time=start.timestamp.astimezone(offset),
+        end_time=end.timestamp.astimezone(offset),
+    )
+    assert result.to_arrow().column("id").to_pylist() == [1]
 
 
 def test_table_changes_mixed_bounds_raises(table: Table) -> None:

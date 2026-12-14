@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from unittest.mock import Mock
 
 import pyarrow as pa
 import pytest
@@ -49,6 +50,41 @@ def test_append_profiling_logs_a_redacted_insert_profile(tmp_path: Path, caplog:
     assert "DUCKLAKE_INSERT" in _operator_names(event["profile"])
     assert "query_name" not in json.dumps(event)
     assert "extra_info" not in json.dumps(event)
+
+
+def test_grouped_profile_keeps_only_known_metrics(caplog: pytest.LogCaptureFixture) -> None:
+    insert = {
+        "name": "DUCKLAKE_INSERT",
+        "type": "EXTENSION",
+        "timing": 0.01,
+        "extra_info": {"name": "private table"},
+        "unknown": "private metric",
+    }
+    connection = Mock()
+    connection.get_profiling_information.return_value = json.dumps(
+        {
+            "query": {"sql": "private query", "total_time": 0.25, "cpu_time": 0.12},
+            "planner": {"total_time": 0.02},
+            "io": {"total_bytes_read": 27},
+            "system": {"peak_buffer_memory": 120, "peak_temp_dir_size": 19},
+            "operator": [{"name": "RESULT_COLLECTOR", "children": [insert]}],
+        }
+    )
+    with caplog.at_level(logging.INFO, logger="pyducklake.profiling"):
+        AppendProfiler(enabled=True).capture(connection, catalog="catalog", table="main.events")
+
+    assert "private" not in caplog.text
+    profile = json.loads(caplog.records[0].message.removeprefix("pyducklake_append_profile "))["profile"]
+    assert profile["latency"] == 0.25
+    assert profile["cpu_time"] == 0.12
+    assert profile["total_bytes_read"] == 27
+    assert profile["system_peak_buffer_memory"] == 120
+    assert profile["system_peak_temp_dir_size"] == 19
+    assert profile["rows_returned"] is None
+    child = profile["children"][0]["children"][0]
+    assert child["operator_name"] == "DUCKLAKE_INSERT"
+    assert child["operator_type"] == "EXTENSION"
+    assert child["operator_timing"] == 0.01
 
 
 @pytest.mark.duckdb15

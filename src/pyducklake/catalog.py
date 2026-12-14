@@ -630,12 +630,8 @@ class Catalog:
         Columns: option_name, description, value, scope, scope_entry
         """
         cat = quote_identifier(self._name)
-        result: Any = self._conn.execute(f"SELECT * FROM {cat}.options()")
-        arrow_obj: Any = result.arrow()
-        if isinstance(arrow_obj, pa.Table):
-            return arrow_obj
-        tbl: pa.Table = arrow_obj.read_all()
-        return tbl
+        result: pa.Table = self._conn.sql(f"SELECT * FROM {cat}.options()").to_arrow_table()
+        return result
 
     # -- Transaction ---------------------------------------------------------
 

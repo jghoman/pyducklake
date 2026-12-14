@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import duckdb
 import pyarrow as pa
@@ -11,20 +11,6 @@ if TYPE_CHECKING:
     from pyducklake.table import Table
 
 __all__ = ["InspectTable"]
-
-
-def _to_arrow_table(result: Any) -> pa.Table:
-    """Convert a DuckDB result to a PyArrow Table.
-
-    DuckDB's ``.arrow()`` may return a ``RecordBatchReader`` or a ``Table``
-    depending on the version. This helper normalises the output.
-    """
-    arrow_obj: Any = result.arrow()
-    if isinstance(arrow_obj, pa.Table):
-        return arrow_obj
-    # RecordBatchReader
-    tbl: pa.Table = arrow_obj.read_all()
-    return tbl
 
 
 class InspectTable:
@@ -43,10 +29,9 @@ class InspectTable:
                  author, commit_message, commit_extra_info
         """
         catalog_name = self._table.catalog.name
-        result = self._table.catalog.connection.execute(
-            f'SELECT * FROM "{catalog_name}".snapshots() ORDER BY snapshot_id'
-        )
-        return _to_arrow_table(result)
+        sql = f'SELECT * FROM "{catalog_name}".snapshots() ORDER BY snapshot_id'
+        result: pa.Table = self._table.catalog.connection.sql(sql).to_arrow_table()
+        return result
 
     def files(
         self,
@@ -88,16 +73,15 @@ class InspectTable:
         if snapshot_time is not None:
             sql += f", snapshot_time := '{escape_string_literal(snapshot_time)}'"
         sql += ")"
-        result = self._table.catalog.connection.execute(sql)
-        return _to_arrow_table(result)
+        result: pa.Table = self._table.catalog.connection.sql(sql).to_arrow_table()
+        return result
 
     def history(self) -> pa.Table:
         """Return snapshot history as an Arrow table, newest-first."""
         catalog_name = self._table.catalog.name
-        result = self._table.catalog.connection.execute(
-            f'SELECT * FROM "{catalog_name}".snapshots() ORDER BY snapshot_id DESC'
-        )
-        return _to_arrow_table(result)
+        sql = f'SELECT * FROM "{catalog_name}".snapshots() ORDER BY snapshot_id DESC'
+        result: pa.Table = self._table.catalog.connection.sql(sql).to_arrow_table()
+        return result
 
     def partitions(self) -> pa.Table:
         """Return partition info as an Arrow table.

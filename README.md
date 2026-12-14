@@ -551,6 +551,14 @@ just docs              # generate API docs
 
 - Expand [Hypothesis](https://hypothesis.readthedocs.io/) property-based test coverage
 
+## Contributors
+
+Thanks to everyone who has contributed to pyducklake!
+
+<a href="https://github.com/jghoman/pyducklake/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=jghoman/pyducklake" alt="pyducklake contributors" />
+</a>
+
 ## License
 
 Apache License 2.0

@@ -696,6 +696,47 @@ class TestDuckdbTypeToDucklake:
         )
         assert _duckdb_type_to_ducklake(ducklake_type_to_sql(expected), [1]) == expected
 
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "a,b",
+            "my field",
+            "a(b",
+            "a]b",
+            'a"b',
+            "O'Brien, Jr.",
+            " lead",
+            "trail ",
+            "a  b",
+            "x\ty",
+            "a\nb",
+            "Mixed Case",
+        ],
+    )
+    def test_quoted_struct_field_names_from_real_describe(self, name: str) -> None:
+        """Parse DuckDB's own DESCRIBE output, not our serializer's, to pin its quoting format."""
+        import duckdb
+
+        from pyducklake.catalog import _duckdb_type_to_ducklake
+
+        quoted = name.replace('"', '""')
+        with duckdb.connect() as conn:
+            conn.execute(f'CREATE TABLE t (s STRUCT("{quoted}" INTEGER, tail VARCHAR))')
+            row = conn.execute("DESCRIBE t").fetchone()
+        assert row is not None
+        result = _duckdb_type_to_ducklake(row[1])
+        assert isinstance(result, StructType)
+        assert [f.name for f in result.fields] == [name, "tail"]
+        assert isinstance(result.fields[0].field_type, IntegerType)
+        assert isinstance(result.fields[1].field_type, StringType)
+
+    @pytest.mark.parametrize("type_str", ["STRUCT(a)", 'STRUCT("a b")', "STRUCT(a INTEGER, b)"])
+    def test_malformed_struct_field_raises(self, type_str: str) -> None:
+        from pyducklake.catalog import _duckdb_type_to_ducklake
+
+        with pytest.raises(ValueError, match="Malformed STRUCT field"):
+            _duckdb_type_to_ducklake(type_str)
+
     def test_nested_quoted_struct_field(self) -> None:
         from pyducklake.catalog import _duckdb_type_to_ducklake
         from pyducklake.types import TimestampTZType

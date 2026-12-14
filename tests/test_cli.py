@@ -56,8 +56,11 @@ def test_version(runner: CliRunner) -> None:
     # version command doesn't require --uri
     result = runner.invoke(cli, ["--uri", "dummy", "version"])
     assert result.exit_code == 0
+    from importlib.metadata import version
+
     from pyducklake import __version__
 
+    assert __version__ == version("pyducklake")
     assert __version__ in result.output
 
 

@@ -49,6 +49,8 @@ jobs:
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: coverage.xml
+          # Required for uploads from main (Codecov treats it as protected); fork PRs fall back to tokenless.
+          token: ${{ secrets.CODECOV_TOKEN }}
 
   integration:
     runs-on: ubuntu-latest

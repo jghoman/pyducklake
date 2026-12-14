@@ -24,6 +24,8 @@ from pyducklake.types import (
     IntegerType,
     NestedField,
     StringType,
+    StructType,
+    ducklake_type_to_sql,
 )
 
 # ---------------------------------------------------------------------------
@@ -389,6 +391,42 @@ class TestExpressionAlgebra:
 # ---------------------------------------------------------------------------
 # Property: scan with limit
 # ---------------------------------------------------------------------------
+
+
+class TestStructFieldNameRoundTrip:
+    """STRUCT field names survive serialization and DuckDB's DESCRIBE output."""
+
+    @given(
+        names=st.lists(
+            st.text(st.characters(blacklist_categories=("Cs",)), min_size=1), min_size=1, max_size=4, unique=True
+        )
+    )
+    @settings(max_examples=200)
+    def test_serializer_round_trip(self, names: list[str]) -> None:
+        from pyducklake.catalog import _duckdb_type_to_ducklake
+
+        expected = StructType(
+            fields=tuple(NestedField(field_id=i + 1, name=n, field_type=IntegerType()) for i, n in enumerate(names))
+        )
+        assert _duckdb_type_to_ducklake(ducklake_type_to_sql(expected), [1]) == expected
+
+    @given(
+        name=st.text(st.characters(blacklist_categories=("Cs",), blacklist_characters="\x00"), min_size=1, max_size=20)
+    )
+    @settings(max_examples=100, deadline=None)
+    def test_real_describe_round_trip(self, name: str) -> None:
+        import duckdb
+
+        from pyducklake.catalog import _duckdb_type_to_ducklake
+
+        quoted = name.replace('"', '""')
+        with duckdb.connect() as conn:
+            conn.execute(f'CREATE TABLE t (s STRUCT("{quoted}" INTEGER, tail VARCHAR))')
+            row = conn.execute("DESCRIBE t").fetchone()
+        assert row is not None
+        result = _duckdb_type_to_ducklake(row[1])
+        assert isinstance(result, StructType)
+        assert [f.name for f in result.fields] == [name, "tail"]
 
 
 class TestScanLimit:

@@ -94,9 +94,10 @@ _DUCKDB_TYPE_MAP: dict[str, DucklakeType] = {
 }
 
 _DECIMAL_RE = re.compile(r"^DECIMAL\((\d+),\s*(\d+)\)$", re.IGNORECASE)
-_STRUCT_RE = re.compile(r"^STRUCT\((.+)\)$", re.IGNORECASE)
-_MAP_RE = re.compile(r"^MAP\((.+)\)$", re.IGNORECASE)
-_LIST_RE = re.compile(r"^(.+)\[\]$")
+# DOTALL: quoted field names may contain newlines, which DuckDB prints verbatim.
+_STRUCT_RE = re.compile(r"^STRUCT\((.+)\)$", re.IGNORECASE | re.DOTALL)
+_MAP_RE = re.compile(r"^MAP\((.+)\)$", re.IGNORECASE | re.DOTALL)
+_LIST_RE = re.compile(r"^(.+)\[\]$", re.DOTALL)
 
 
 def _duckdb_type_to_ducklake(type_str: str, field_id_counter: list[int] | None = None) -> DucklakeType:
@@ -142,7 +143,10 @@ def _duckdb_type_to_ducklake(type_str: str, field_id_counter: list[int] | None =
         fields: list[NestedField] = []
         for fdef in field_defs:
             fdef = fdef.strip()
-            fname, ftype_str = _split_top_level(fdef, separator=" ", maxsplit=1)
+            name_and_type = _split_top_level(fdef, separator=" ", maxsplit=1)
+            if len(name_and_type) != 2:
+                raise ValueError(f"Malformed STRUCT field: {fdef!r} in {type_str!r}")
+            fname, ftype_str = name_and_type
             if fname.startswith('"') and fname.endswith('"'):
                 fname = fname[1:-1].replace('""', '"')
             ftype = _duckdb_type_to_ducklake(ftype_str, field_id_counter)

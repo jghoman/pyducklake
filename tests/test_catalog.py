@@ -683,6 +683,33 @@ class TestDuckdbTypeToDucklake:
         assert isinstance(result, StructType)
         assert result.fields[0].name == "my_field"
 
+    @pytest.mark.parametrize("name", ["a,b", "my field", "a(b", "a]b", 'a"b', "O'Brien, Jr."])
+    def test_quoted_struct_field_names_roundtrip(self, name: str) -> None:
+        from pyducklake.catalog import _duckdb_type_to_ducklake
+        from pyducklake.types import ducklake_type_to_sql
+
+        expected = StructType(
+            fields=(
+                NestedField(field_id=1, name=name, field_type=IntegerType()),
+                NestedField(field_id=2, name="tail", field_type=StringType()),
+            )
+        )
+        assert _duckdb_type_to_ducklake(ducklake_type_to_sql(expected), [1]) == expected
+
+    def test_nested_quoted_struct_field(self) -> None:
+        from pyducklake.catalog import _duckdb_type_to_ducklake
+        from pyducklake.types import TimestampTZType
+
+        result = _duckdb_type_to_ducklake('MAP(VARCHAR, STRUCT("a), b" STRUCT("x""y" TIMESTAMP WITH TIME ZONE)))')
+        assert isinstance(result, MapType)
+        assert isinstance(result.value_type, StructType)
+        outer = result.value_type.fields[0]
+        assert outer.name == "a), b"
+        assert isinstance(outer.field_type, StructType)
+        inner = outer.field_type.fields[0]
+        assert inner.name == 'x"y'
+        assert isinstance(inner.field_type, TimestampTZType)
+
     def test_nested_struct_in_list(self) -> None:
         from pyducklake.catalog import _duckdb_type_to_ducklake
 

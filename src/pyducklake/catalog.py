@@ -142,10 +142,9 @@ def _duckdb_type_to_ducklake(type_str: str, field_id_counter: list[int] | None =
         fields: list[NestedField] = []
         for fdef in field_defs:
             fdef = fdef.strip()
-            # "name TYPE" — split on first whitespace
-            space_idx = fdef.index(" ")
-            fname = fdef[:space_idx].strip().strip('"')
-            ftype_str = fdef[space_idx + 1 :].strip()
+            fname, ftype_str = _split_top_level(fdef, separator=" ", maxsplit=1)
+            if fname.startswith('"') and fname.endswith('"'):
+                fname = fname[1:-1].replace('""', '"')
             ftype = _duckdb_type_to_ducklake(ftype_str, field_id_counter)
             fid = _next_id(field_id_counter)
             fields.append(NestedField(field_id=fid, name=fname, field_type=ftype))
@@ -163,25 +162,29 @@ def _next_id(counter: list[int] | None) -> int:
     return val
 
 
-def _split_top_level(s: str) -> list[str]:
-    """Split a string by commas, respecting parentheses and bracket nesting."""
+def _split_top_level(s: str, separator: str = ",", maxsplit: int = -1) -> list[str]:
+    """Split outside nested types and double-quoted field names."""
     parts: list[str] = []
     depth = 0
-    current: list[str] = []
-    for ch in s:
-        if ch in ("(", "["):
+    quoted = False
+    start = 0
+    for i, ch in enumerate(s):
+        if ch == '"':
+            # An escaped quote ("") toggles twice, leaving the state unchanged.
+            quoted = not quoted
+        elif quoted:
+            continue
+        elif ch in ("(", "["):
             depth += 1
-            current.append(ch)
         elif ch in (")", "]"):
             depth -= 1
-            current.append(ch)
-        elif ch == "," and depth == 0:
-            parts.append("".join(current))
-            current = []
-        else:
-            current.append(ch)
-    if current:
-        parts.append("".join(current))
+        elif ch == separator and depth == 0:
+            parts.append(s[start:i])
+            start = i + 1
+            if len(parts) == maxsplit:
+                break
+    if start < len(s):
+        parts.append(s[start:])
     return parts
 
 

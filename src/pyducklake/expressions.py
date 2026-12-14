@@ -34,6 +34,11 @@ __all__ = [
 ]
 
 
+def format_timestamp_literal(value: datetime.datetime) -> str:
+    """Keep the UTC offset when supplied and preserve microseconds for naive values."""
+    return f"'{value.isoformat(sep=' ', timespec='microseconds')}'"
+
+
 def _format_value(value: Any) -> str:
     """Format a Python value as a SQL literal."""
     if value is None:
@@ -43,7 +48,7 @@ def _format_value(value: Any) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, datetime.datetime):
-        return f"'{value.strftime('%Y-%m-%d %H:%M:%S.%f')}'"
+        return format_timestamp_literal(value)
     if isinstance(value, datetime.date):
         return f"'{value.isoformat()}'"
     if isinstance(value, str):

@@ -143,6 +143,14 @@ class TestComparisonPredicates:
         expr = EqualTo("ts", dt)
         assert expr.to_sql() == "\"ts\" = '2024-01-15 10:30:00.000000'"
 
+    def test_aware_datetime_matches_the_same_instant(self) -> None:
+        offset = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+        dt = datetime.datetime(2024, 1, 15, 10, 30, 0, 123456, tzinfo=offset)
+        predicate = EqualTo("ts", dt).to_sql()
+        with duckdb.connect() as conn:
+            conn.execute("SET TimeZone = 'UTC'")
+            assert conn.execute(f"SELECT {predicate} FROM (SELECT ? AS ts)", [dt]).fetchone() == (True,)
+
 
 class TestInEmptyValues:
     def test_in_empty_values_is_always_false(self) -> None:

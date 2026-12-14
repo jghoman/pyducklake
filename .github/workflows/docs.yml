@@ -7,6 +7,11 @@ on:
 permissions:
   contents: read
 
+# Pages allows only one deployment at a time; queue runs instead of failing.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest

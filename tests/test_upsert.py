@@ -5,12 +5,22 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import duckdb
 import pyarrow as pa
 import pytest
 
 from pyducklake import Catalog, NoSuchTableError, Schema, Table, UpsertResult
 from pyducklake.expressions import GreaterThan
-from pyducklake.types import IntegerType, NestedField, StringType, StructType
+from pyducklake.types import (
+    DoubleType,
+    DucklakeType,
+    IntegerType,
+    NestedField,
+    StringType,
+    StructType,
+    TimestampTZType,
+    UUIDType,
+)
 
 
 @pytest.fixture()
@@ -282,6 +292,277 @@ def test_upsert_with_different_column_order(table: Table) -> None:
     data = table.scan().to_arrow()
     id_to_name = dict(zip(data.column("id").to_pylist(), data.column("name").to_pylist()))
     assert id_to_name[1] == "alice_v2"
+
+
+# ---------------------------------------------------------------------------
+# Join key semantics and result counts (#120)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def nullable_key_table(catalog: Catalog) -> Table:
+    schema = Schema(
+        NestedField(field_id=1, name="a", field_type=IntegerType()),
+        NestedField(field_id=2, name="b", field_type=StringType()),
+        NestedField(field_id=3, name="v", field_type=StringType()),
+    )
+    return catalog.create_table("upsert_nullable_key", schema)
+
+
+def _sorted_rows(table: Table) -> list[dict[str, object]]:
+    return sorted(table.scan().to_arrow().to_pylist(), key=repr)
+
+
+def test_upsert_duplicate_key_matching_target_raises(table: Table) -> None:
+    table.append(_make_arrow_table([1], ["alice"], [10]))
+    before = _sorted_rows(table)
+    snapshots = len(table.snapshots())
+    src = _make_arrow_table([1, 1], ["a1", "a2"], [11, 12])
+    with pytest.raises(ValueError, match=r"duplicate join key.*\(1\)"):
+        table.upsert(src, join_cols=["id"])
+    assert _sorted_rows(table) == before
+    assert len(table.snapshots()) == snapshots
+
+
+def test_upsert_duplicate_key_not_in_target_raises(table: Table) -> None:
+    table.append(_make_arrow_table([2], ["bob"], [20]))
+    before = _sorted_rows(table)
+    src = _make_arrow_table([1, 3, 1], ["a1", "c", "a2"], [11, 30, 12])
+    with pytest.raises(ValueError, match="duplicate join key"):
+        table.upsert(src, join_cols=["id"])
+    assert _sorted_rows(table) == before
+
+
+def test_upsert_duplicate_composite_key_raises(nullable_key_table: Table) -> None:
+    src = pa.table({"a": pa.array([1, 1], type=pa.int32()), "b": ["x", "x"], "v": ["v1", "v2"]})
+    with pytest.raises(ValueError, match=r"duplicate join key.*\(1, 'x'\)"):
+        nullable_key_table.upsert(src, join_cols=["a", "b"])
+    assert nullable_key_table.scan().count() == 0
+
+
+def test_upsert_composite_key_sharing_one_column_is_not_duplicate(nullable_key_table: Table) -> None:
+    src = pa.table({"a": pa.array([1, 1], type=pa.int32()), "b": ["x", "y"], "v": ["v1", "v2"]})
+    result = nullable_key_table.upsert(src, join_cols=["a", "b"])
+    assert result == UpsertResult(rows_updated=0, rows_inserted=2)
+
+
+def test_upsert_duplicate_key_spelled_in_other_case_raises(table: Table) -> None:
+    """Duplicate detection uses the resolved join column, whatever case join_cols uses."""
+    src = _make_arrow_table([1, 1], ["a1", "a2"], [11, 12])
+    with pytest.raises(ValueError, match="duplicate join key"):
+        table.upsert(src, join_cols=["ID"])
+
+
+def test_upsert_key_checks_accept_polars_string_view_source(nullable_key_table: Table) -> None:
+    """Polars exports strings as string_view; pyarrow cannot filter those, so key checks must not push filters."""
+    import polars as pl
+
+    nullable_key_table.append(pa.table({"a": pa.array([1], type=pa.int32()), "b": ["x"], "v": ["old"]}))
+    src = pl.DataFrame(
+        {"a": [1, 2], "b": ["x", "y"], "v": ["new", "w"]}, schema={"a": pl.Int32, "b": pl.String, "v": pl.String}
+    )
+    assert nullable_key_table.upsert(src, join_cols=["b"]) == UpsertResult(rows_updated=1, rows_inserted=1)
+    dup = pl.DataFrame(
+        {"a": [3, 4], "b": ["z", "z"], "v": ["p", "q"]}, schema={"a": pl.Int32, "b": pl.String, "v": pl.String}
+    )
+    with pytest.raises(ValueError, match=r"duplicate join key.*\('z'\)"):
+        nullable_key_table.upsert(dup, join_cols=["b"])
+
+
+@pytest.mark.parametrize(
+    ("values", "duplicate"),
+    [
+        ([float("nan"), float("nan")], True),
+        ([-0.0, 0.0], True),
+        ([1.0, 2.0], False),
+    ],
+)
+def test_upsert_float_key_duplicates_follow_sql_equality(
+    catalog: Catalog, values: list[float], duplicate: bool
+) -> None:
+    """DuckDB's = treats NaN as equal to NaN and -0.0 as equal to 0.0; duplicate detection agrees."""
+    schema = Schema(
+        NestedField(field_id=1, name="k", field_type=DoubleType()),
+        NestedField(field_id=2, name="v", field_type=StringType()),
+    )
+    tbl = catalog.create_table("upsert_float_key", schema)
+    src = pa.table({"k": pa.array(values, type=pa.float64()), "v": ["a", "b"]})
+    if duplicate:
+        with pytest.raises(ValueError, match="duplicate join key"):
+            tbl.upsert(src, join_cols=["k"])
+    else:
+        assert tbl.upsert(src, join_cols=["k"]) == UpsertResult(rows_updated=0, rows_inserted=2)
+
+
+_UUID = "6f1c2a3e-0000-4000-8000-00000000000a"
+
+
+def _key_table(catalog: Catalog, key_type: DucklakeType) -> Table:
+    schema = Schema(
+        NestedField(field_id=1, name="k", field_type=key_type),
+        NestedField(field_id=2, name="v", field_type=StringType()),
+    )
+    return catalog.create_table("upsert_typed_key", schema)
+
+
+@pytest.mark.parametrize(
+    ("key_type", "seed_key", "source_keys"),
+    [
+        pytest.param(UUIDType(), _UUID, pa.array([_UUID, _UUID.upper()]), id="uuid-strings-differing-in-case"),
+        pytest.param(IntegerType(), 1, pa.array(["1", "01"]), id="int-from-zero-padded-strings"),
+        pytest.param(
+            TimestampTZType(),
+            None,
+            pa.array(["2024-01-01 12:00:00+00", "2024-01-01 14:00:00+02"]),
+            id="timestamptz-same-instant-two-offsets",
+        ),
+        pytest.param(IntegerType(), None, pa.array([1.2, 1.4]), id="int-from-doubles-rounding-alike"),
+    ],
+)
+def test_upsert_keys_equal_after_cast_to_table_type_are_duplicates(
+    catalog: Catalog, key_type: DucklakeType, seed_key: object, source_keys: pa.Array
+) -> None:
+    """Keys are compared as the table's type, as the MERGE compares them, not as the source's type."""
+    tbl = _key_table(catalog, key_type)
+    if seed_key is not None:
+        catalog.connection.execute(f"INSERT INTO {tbl.fully_qualified_name} VALUES (?, 'seed')", [seed_key])
+    before_rows = tbl.scan().count()
+    before_snapshots = len(tbl.snapshots())
+    src = pa.table({"k": source_keys, "v": ["a", "b"]})
+    with pytest.raises(ValueError, match="duplicate join key"):
+        tbl.upsert(src, join_cols=["k"])
+    assert tbl.scan().count() == before_rows
+    assert len(tbl.snapshots()) == before_snapshots
+
+
+def test_upsert_uuid_string_in_other_case_matches_existing_row(catalog: Catalog) -> None:
+    tbl = _key_table(catalog, UUIDType())
+    catalog.connection.execute(f"INSERT INTO {tbl.fully_qualified_name} VALUES (?, 'old')", [_UUID])
+    other = "6f1c2a3e-0000-4000-8000-00000000000b"
+    src = pa.table({"k": [_UUID.upper(), other.upper()], "v": ["new", "other"]})
+    assert tbl.upsert(src, join_cols=["k"]) == UpsertResult(rows_updated=1, rows_inserted=1)
+    rows = catalog.connection.execute(f"SELECT k::VARCHAR, v FROM {tbl.fully_qualified_name} ORDER BY 1").fetchall()
+    assert rows == [(_UUID, "new"), (other, "other")]
+
+
+def test_upsert_uncastable_key_writes_nothing(catalog: Catalog) -> None:
+    tbl = _key_table(catalog, IntegerType())
+    tbl.append(pa.table({"k": pa.array([1], type=pa.int32()), "v": ["seed"]}))
+    before = len(tbl.snapshots())
+    src = pa.table({"k": ["2", "abc"], "v": ["a", "b"]})
+    with pytest.raises(duckdb.ConversionException, match="abc"):
+        tbl.upsert(src, join_cols=["k"])
+    assert len(tbl.snapshots()) == before
+    assert tbl.scan().count() == 1
+
+
+def test_upsert_null_join_key_raises(nullable_key_table: Table) -> None:
+    src = pa.table({"a": pa.array([1, None], type=pa.int32()), "b": ["x", "y"], "v": ["v1", "v2"]})
+    with pytest.raises(ValueError, match=r"NULL in join column.*'a'"):
+        nullable_key_table.upsert(src, join_cols=["a", "b"])
+    assert nullable_key_table.scan().count() == 0
+
+
+def test_upsert_pandas_nan_key_arrives_as_null_and_raises(catalog: Catalog) -> None:
+    import pandas as pd
+
+    tbl = _key_table(catalog, DoubleType())
+    src = pd.DataFrame({"k": [1.0, float("nan")], "v": ["a", "b"]})
+    with pytest.raises(ValueError, match="NULL in join column"):
+        tbl.upsert(src, join_cols=["k"])
+    assert tbl.scan().count() == 0
+
+
+def test_upsert_null_in_second_join_column_raises(nullable_key_table: Table) -> None:
+    src = pa.table({"a": pa.array([1], type=pa.int32()), "b": pa.array([None], type=pa.string()), "v": ["v1"]})
+    with pytest.raises(ValueError, match=r"NULL in join column.*'b'"):
+        nullable_key_table.upsert(src, join_cols=["a", "b"])
+
+
+def test_upsert_repeated_null_key_does_not_accumulate_rows(nullable_key_table: Table) -> None:
+    """Before #120 every upsert of a NULL-key row inserted another copy."""
+    src = pa.table({"a": pa.array([None], type=pa.int32()), "b": ["x"], "v": ["v1"]})
+    for _ in range(2):
+        with pytest.raises(ValueError, match="NULL in join column"):
+            nullable_key_table.upsert(src, join_cols=["a"])
+    assert nullable_key_table.scan().count() == 0
+
+
+def test_upsert_null_in_non_join_column_of_nullable_table_is_allowed(nullable_key_table: Table) -> None:
+    src = pa.table({"a": pa.array([1], type=pa.int32()), "b": pa.array([None], type=pa.string()), "v": ["v1"]})
+    result = nullable_key_table.upsert(src, join_cols=["a"])
+    assert result == UpsertResult(rows_updated=0, rows_inserted=1)
+
+
+def test_upsert_counts_every_target_row_a_key_matches(table: Table) -> None:
+    """A key that matches two target rows updates both; rows_updated counts target rows."""
+    table.append(_make_arrow_table([1, 1, 2], ["a", "b", "c"], [1, 2, 3]))
+    result = table.upsert(_make_arrow_table([1, 3], ["new", "d"], [10, 30]), join_cols=["id"])
+    assert result == UpsertResult(rows_updated=2, rows_inserted=1)
+    assert _sorted_rows(table) == sorted(
+        [
+            {"id": 1, "name": "new", "value": 10},
+            {"id": 1, "name": "new", "value": 10},
+            {"id": 2, "name": "c", "value": 3},
+            {"id": 3, "name": "d", "value": 30},
+        ],
+        key=repr,
+    )
+
+
+def test_upsert_all_columns_are_join_cols_reports_no_updates(nullable_key_table: Table) -> None:
+    """With nothing to SET, matched target rows are left untouched and not counted."""
+    nullable_key_table.append(pa.table({"a": pa.array([1], type=pa.int32()), "b": ["x"], "v": ["v"]}))
+    src = pa.table({"a": pa.array([1, 2], type=pa.int32()), "b": ["x", "y"], "v": ["v", "w"]})
+    result = nullable_key_table.upsert(src, join_cols=["a", "b", "v"])
+    assert result == UpsertResult(rows_updated=0, rows_inserted=1)
+    assert nullable_key_table.scan().count() == 2
+
+
+def test_upsert_creates_exactly_one_snapshot(table: Table) -> None:
+    """The key checks and the insert count are reads and must not commit snapshots of their own."""
+    table.append(_make_arrow_table([1], ["alice"], [10]))
+    before = len(table.snapshots())
+    result = table.upsert(_make_arrow_table([1, 2], ["a2", "bob"], [11, 20]), join_cols=["id"])
+    assert result == UpsertResult(rows_updated=1, rows_inserted=1)
+    assert len(table.snapshots()) == before + 1
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [pytest.param([1, 1], id="duplicate-key"), pytest.param([None], id="null-key")],
+)
+def test_rejected_upsert_creates_no_snapshot(nullable_key_table: Table, ids: list[int | None]) -> None:
+    before = len(nullable_key_table.snapshots())
+    src = pa.table({"a": pa.array(ids, type=pa.int32()), "b": ["x"] * len(ids), "v": ["v"] * len(ids)})
+    with pytest.raises(ValueError):
+        nullable_key_table.upsert(src, join_cols=["a"])
+    assert len(nullable_key_table.snapshots()) == before
+
+
+def test_failed_merge_writes_nothing(catalog: Catalog) -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="id", field_type=IntegerType(), required=True),
+        NestedField(field_id=2, name="name", field_type=StringType(), required=True),
+    )
+    tbl = catalog.create_table("upsert_required", schema)
+    before = len(tbl.snapshots())
+    src = pa.table({"id": pa.array([1], type=pa.int32()), "name": pa.array([None], type=pa.string())})
+    with pytest.raises(duckdb.Error, match="NOT NULL"):
+        tbl.upsert(src, join_cols=["id"])
+    assert len(tbl.snapshots()) == before
+    assert tbl.scan().count() == 0
+    ok = pa.table({"id": pa.array([1], type=pa.int32()), "name": ["n"]})
+    assert tbl.upsert(ok, join_cols=["id"]) == UpsertResult(rows_updated=0, rows_inserted=1)
+
+
+def test_upsert_inside_rolled_back_transaction_writes_nothing(catalog: Catalog, table: Table) -> None:
+    table.append(_make_arrow_table([1], ["alice"], [10]))
+    txn = catalog.begin_transaction()
+    result = table.upsert(_make_arrow_table([1, 2], ["a2", "bob"], [11, 20]), join_cols=["id"])
+    assert result == UpsertResult(rows_updated=1, rows_inserted=1)
+    txn.rollback()
+    assert _sorted_rows(table) == [{"id": 1, "name": "alice", "value": 10}]
 
 
 def _rows_by_id(table: Table) -> dict[int, dict[str, object]]:

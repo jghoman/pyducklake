@@ -14,6 +14,7 @@ import pytest
 
 from pyducklake import Catalog, Schema, Table
 from pyducklake.exceptions import DucklakeError
+from pyducklake.table import _fold_identifier_case
 from pyducklake.transaction import _connection_in_transaction
 from pyducklake.types import BigIntType, IntegerType, NestedField, StringType
 
@@ -444,6 +445,39 @@ def test_rollback_gives_up_when_catalog_keeps_changing(table: Table, monkeypatch
     assert len(table.snapshots()) == before + 3  # only the noise inserts
 
 
+def test_rollback_column_recreated_after_pinned_read_conflicts(table: Table, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A drop and re-add of a same-name column committed after the transaction's pinned read
+    (so after the head check, before EXPLAIN) fails the rollback at COMMIT; old values never
+    reach the new column.  A second Catalog cannot attach the same DuckDB file in one process
+    ("Unique file handle conflict"), so the other writer is a second connection (cursor)."""
+    table.append(_make_df([1], ["alice"]))
+    target = _head(table)
+    table.append(_make_df([2], ["bob"]))
+    other = table.catalog.connection.cursor()
+    fqn = table.fully_qualified_name
+    original = Table._pinned_head_snapshot_id
+    calls = 0
+
+    def racing_pin(self: Table) -> int:
+        nonlocal calls
+        calls += 1
+        pinned = original(self)
+        other.execute(f'ALTER TABLE {fqn} DROP COLUMN "name"')
+        other.execute(f'ALTER TABLE {fqn} ADD COLUMN "name" VARCHAR')
+        return pinned
+
+    monkeypatch.setattr(Table, "_pinned_head_snapshot_id", racing_pin)
+    before = len(table.snapshots())
+    with pytest.raises(duckdb.TransactionException, match="altered"):
+        table.rollback_to_snapshot(target)
+
+    assert calls == 1
+    assert _rows(table) == [(1, None), (2, None)]
+    assert len(table.snapshots()) == before + 2  # the drop and the re-add, nothing from the rollback
+    assert _temp_tables(table.catalog) == []
+    assert not _connection_in_transaction(table.catalog.connection)
+
+
 # -- Schema changes since the target --------------------------------------------
 
 
@@ -622,6 +656,61 @@ def test_rollback_to_snapshot_of_dropped_predecessor_raises(catalog: Catalog, ta
         new_table.rollback_to_snapshot(target)
 
     assert _rows(new_table) == [(2, "new")]
+
+
+def _two_versions(table: Table) -> int:
+    table.append(_make_df([1], ["alice"]))
+    target = _head(table)
+    table.append(_make_df([2], ["bob"]))
+    return target
+
+
+def test_rollback_differently_cased_namespace(catalog: Catalog) -> None:
+    """DuckDB resolves ("MAIN", "t") to main.t; the Table keeps the caller's casing."""
+    table = catalog.create_table(
+        ("MAIN", "rollback_tbl"),
+        Schema(
+            NestedField(field_id=1, name="id", field_type=IntegerType(), required=True),
+            NestedField(field_id=2, name="name", field_type=StringType()),
+        ),
+    )
+    assert table.namespace == "MAIN"
+    target = _two_versions(table)
+
+    table.rollback_to_snapshot(target)
+
+    assert _rows(table) == [(1, "alice")]
+
+
+def test_rollback_differently_cased_table_name(catalog: Catalog, table: Table) -> None:
+    target = _two_versions(table)
+    recased = Table(("Main", "ROLLBACK_Tbl"), table.schema, catalog)
+
+    recased.rollback_to_snapshot(target)
+
+    assert _rows(table) == [(1, "alice")]
+
+
+def test_rollback_does_not_fold_non_ascii_case(catalog: Catalog) -> None:
+    """DuckDB folds only ASCII letters: "É" and "é" name different schemas."""
+    catalog.create_namespace("é")
+    table = catalog.create_table(
+        ("é", "t"),
+        Schema(
+            NestedField(field_id=1, name="id", field_type=IntegerType(), required=True),
+            NestedField(field_id=2, name="name", field_type=StringType()),
+        ),
+    )
+    target = _two_versions(table)
+
+    with pytest.raises(ValueError, match="did not exist at snapshot"):
+        Table(("É", "T"), table.schema, catalog).rollback_to_snapshot(target)
+
+    assert _rows(table) == [(1, "alice"), (2, "bob")]
+
+
+def test_fold_identifier_case_is_ascii_only() -> None:
+    assert _fold_identifier_case("MAIN_Tbl_É") == "main_tbl_É"
 
 
 def test_rollback_to_expired_snapshot_raises(table: Table) -> None:

@@ -8,6 +8,7 @@ Run with: uv run python -m pytest tests/integration -m integration -v --tb=short
 
 from __future__ import annotations
 
+import duckdb
 import pyarrow as pa
 import pytest
 
@@ -19,6 +20,7 @@ from pyducklake import (
     NoSuchNamespaceError,
     NoSuchTableError,
     Schema,
+    Table,
     TableAlreadyExistsError,
 )
 from pyducklake.cdc import ChangeSet
@@ -367,6 +369,76 @@ class TestRollbackToSnapshot:
             txn.load_table("rb_txn").append(pa.table({"id": [3], "name": ["c"], "value": [3.0]}))
 
         assert sorted(tbl.scan().to_arrow().column("id").to_pylist()) == [1, 2, 3]
+
+    def test_rollback_differently_cased_identifiers(
+        self, catalog: Catalog, simple_schema: Schema, request: pytest.FixtureRequest
+    ) -> None:
+        _mysql_xfail(request)
+        tbl = catalog.create_table(("MAIN", "Rb_Case"), simple_schema)
+        tbl.append(pa.table({"id": [1], "name": ["a"], "value": [1.0]}))
+        target = tbl.snapshots()[-1].snapshot_id
+        tbl.append(pa.table({"id": [2], "name": ["b"], "value": [2.0]}))
+
+        Table(("Main", "RB_CASE"), tbl.schema, catalog).rollback_to_snapshot(target)
+
+        assert tbl.scan().to_arrow().column("id").to_pylist() == [1]
+
+    def test_rollback_column_recreated_after_pinned_read(
+        self,
+        catalog: Catalog,
+        simple_schema: Schema,
+        request: pytest.FixtureRequest,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Another catalog drops and re-adds "name" right after the rollback's transaction
+        pins its snapshot (before EXPLAIN).  Old values must never reach the new column."""
+        _mysql_xfail(request)
+        backend = _backend(request)
+        if backend == "duckdb":
+            pytest.skip("a second Catalog cannot attach the same DuckDB file in-process; see tests/test_rollback.py")
+        tbl = catalog.create_table("rb_race", simple_schema)
+        tbl.append(pa.table({"id": [1], "name": ["a"], "value": [1.0]}))
+        target = tbl.snapshots()[-1].snapshot_id
+        tbl.append(pa.table({"id": [2], "name": ["b"], "value": [2.0]}))
+        other = Catalog(catalog.name, catalog._uri, data_path=catalog._data_path)
+        fqn = tbl.fully_qualified_name
+        original = Table._pinned_head_snapshot_id
+        other_errors: list[duckdb.Error] = []
+
+        def racing_pin(self: Table) -> int:
+            pinned = original(self)
+            try:
+                other.connection.execute(f'ALTER TABLE {fqn} DROP COLUMN "name"')
+                other.connection.execute(f'ALTER TABLE {fqn} ADD COLUMN "name" VARCHAR')
+            except duckdb.Error as exc:
+                other_errors.append(exc)
+            finally:
+                other.close()
+            return pinned
+
+        monkeypatch.setattr(Table, "_pinned_head_snapshot_id", racing_pin)
+        before = len(tbl.snapshots())
+
+        if backend == "postgres":
+            # Both DDL commits land; the rollback's COMMIT then conflicts.
+            with pytest.raises(duckdb.TransactionException, match="altered"):
+                tbl.rollback_to_snapshot(target)
+            assert other_errors == []
+            assert len(tbl.snapshots()) == before + 2
+            expected = [(1, None, 1.0), (2, None, 2.0)]
+        else:
+            # SQLite: the rollback's open read transaction blocks the other writer's COMMIT,
+            # so the schema never changes under the rollback, which then succeeds.
+            tbl.rollback_to_snapshot(target)
+            assert len(other_errors) == 1
+            assert "database is locked" in str(other_errors[0])
+            assert len(tbl.snapshots()) == before + 1
+            expected = [(1, "a", 1.0)]
+
+        rows = sorted((r["id"], r["name"], r["value"]) for r in tbl.scan().to_arrow().to_pylist())
+        assert rows == expected
+        temps = catalog.fetchall("SELECT table_name FROM duckdb_tables() WHERE temporary")
+        assert temps == []
 
 
 # ---------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+import string
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -49,6 +50,14 @@ class UpsertResult:
 
     rows_updated: int
     rows_inserted: int
+
+
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def _fold_identifier_case(name: str) -> str:
+    """Fold case the way DuckDB compares identifiers: ASCII letters only, so "É" and "é" stay distinct."""
+    return name.translate(_ASCII_LOWER)
 
 
 # Map-then-transaction attempts before rollback_to_snapshot gives up on a busy catalog.
@@ -315,15 +324,22 @@ class Table:
                 return f"{alias}.begin_snapshot <= {n} AND ({alias}.end_snapshot IS NULL OR {alias}.end_snapshot > {n})"
             return f"{alias}.end_snapshot IS NULL"
 
+        wanted = (_fold_identifier_case(self.namespace), _fold_identifier_case(self.name))
+
         def table_id(at_target: bool) -> int | None:
+            # lower() folds every letter ASCII folding does, so it only narrows the rows;
+            # the match itself is DuckDB's ASCII-only folding.
             rows: list[tuple[Any, ...]] = conn.execute(
-                f"SELECT t.table_id FROM {meta}.ducklake_table t "
+                f"SELECT t.table_id, s.schema_name, t.table_name FROM {meta}.ducklake_table t "
                 f"JOIN {meta}.ducklake_schema s ON t.schema_id = s.schema_id "
-                f"WHERE s.schema_name = ? AND t.table_name = ? "
+                f"WHERE lower(s.schema_name) = lower(?) AND lower(t.table_name) = lower(?) "
                 f"AND {alive('s', at_target)} AND {alive('t', at_target)}",
                 [self.namespace, self.name],
             ).fetchall()
-            return int(rows[0][0]) if rows else None
+            for row in rows:
+                if (_fold_identifier_case(str(row[1])), _fold_identifier_case(str(row[2]))) == wanted:
+                    return int(row[0])
+            return None
 
         current_id = table_id(at_target=False)
         if current_id is None or table_id(at_target=True) != current_id:

@@ -6,10 +6,10 @@ import os
 import tempfile
 
 import pyarrow as pa
-from hypothesis import given, settings
+from hypothesis import event, given, note, settings
 from hypothesis import strategies as st
 
-from pyducklake import Catalog, Schema
+from pyducklake import Catalog, Schema, UpsertResult
 from pyducklake.expressions import (
     AlwaysFalse,
     AlwaysTrue,
@@ -224,41 +224,86 @@ class TestDeleteConsistency:
 
 class TestUpsertInvariants:
     @given(data=st.data())
-    @settings(max_examples=20)
+    @settings(max_examples=50, deadline=None)
     def test_upsert_row_accounting(self, data: st.DataObject) -> None:
-        """rows_updated + rows_inserted == source rows (with unique keys)."""
+        """Counts and resulting rows match a model, including duplicate and NULL keys on either side (#120).
+
+        The target holds several rows for some keys and sometimes a NULL key
+        (written by append); the source mixes matched and unmatched keys. The
+        source is rejected before any write if it has a NULL key or two rows
+        whose keys are equal as the table's type; otherwise every source key
+        updates each target row it matches or inserts one row. The source key
+        column is sometimes strings, zero-padded at random, so keys must be
+        compared after the cast to the table's INTEGER.
+        """
+        schema = Schema(
+            NestedField(field_id=1, name="id", field_type=IntegerType()),
+            NestedField(field_id=2, name="name", field_type=StringType()),
+        )
         cat, _ = _fresh_catalog()
-        table = cat.create_table("t", _TEST_SCHEMA)
-        n_seed = data.draw(st.integers(min_value=1, max_value=20))
-        seed_ids = _unique_ids(data, n_seed)
-        seed_df = pa.table(
-            {
-                "id": pa.array(seed_ids, type=pa.int32()),
-                "name": pa.array([f"n{i}" for i in range(n_seed)], type=pa.string()),
-                "value": pa.array(list(range(n_seed)), type=pa.int32()),
-            }
-        )
-        table.append(seed_df)
+        table = cat.create_table("t", schema)
 
-        n_upsert = data.draw(st.integers(min_value=1, max_value=20))
-        upsert_ids = _unique_ids(data, n_upsert)
-        upsert_df = pa.table(
-            {
-                "id": pa.array(upsert_ids, type=pa.int32()),
-                "name": pa.array([f"u{i}" for i in range(n_upsert)], type=pa.string()),
-                "value": pa.array(list(range(100, 100 + n_upsert)), type=pa.int32()),
-            }
-        )
-        result = table.upsert(upsert_df, join_cols=["id"])
+        # Target: a small key pool makes duplicated target keys common, and
+        # some targets also hold a NULL-key row.
+        seed_keys = data.draw(st.lists(st.integers(min_value=0, max_value=4), min_size=2, max_size=10), label="seed")
+        seed_ids: list[int | None] = [*seed_keys, *[None] * data.draw(st.sampled_from([0, 0, 0, 1]))]
+        seed = [{"id": k, "name": f"s{i}"} for i, k in enumerate(seed_ids)]
+        table.append(pa.Table.from_pylist(seed, schema=schema.as_arrow()))
 
-        assert result.rows_updated + result.rows_inserted == n_upsert
+        # Source: at least one key that matches the target and one that does not.
+        matched = data.draw(st.lists(st.sampled_from(sorted(set(seed_keys))), min_size=1, unique=True))
+        unmatched = data.draw(st.lists(st.integers(min_value=5, max_value=9), min_size=1, max_size=4, unique=True))
+        src_ids: list[int | None] = list(data.draw(st.permutations([*matched, *unmatched])))
+        # A flawed source gets one NULL key (about 1 in 8) or one duplicated key
+        # (about 1 in 4). Hypothesis favours early choices, so "none" is first.
+        flaws = ["none", "duplicate", "null", "none", "duplicate", "none", "none", "none"]
+        flaw = data.draw(st.sampled_from(flaws), label="flaw")
+        if flaw == "null":
+            src_ids.insert(data.draw(st.integers(0, len(src_ids))), None)
+        elif flaw == "duplicate":
+            src_ids.insert(data.draw(st.integers(0, len(src_ids))), data.draw(st.sampled_from(src_ids)))
+        note(f"src_ids={src_ids}")
 
-        overlap = len(set(seed_ids) & set(upsert_ids))
-        assert result.rows_updated == overlap
-        assert result.rows_inserted == n_upsert - overlap
+        if data.draw(st.booleans(), label="string keys"):
+            pads = data.draw(st.lists(st.integers(0, 2), min_size=len(src_ids), max_size=len(src_ids)))
+            if flaw == "duplicate":
+                # Spell the two copies differently, so they are equal only as INTEGER.
+                first, second = (i for i, k in enumerate(src_ids) if src_ids.count(k) == 2)
+                pads[second] = (pads[first] + 1) % 3
+            key_array = pa.array([None if k is None else "0" * p + str(k) for k, p in zip(src_ids, pads, strict=True)])
+        else:
+            key_array = pa.array(src_ids, type=pa.int32())
+        names = [f"u{i}" for i in range(len(src_ids))]
+        src = pa.table({"id": key_array, "name": names})
 
-        expected_total = len(set(seed_ids) | set(upsert_ids))
-        assert table.scan().count() == expected_total
+        result_or_error: UpsertResult | ValueError
+        try:
+            result_or_error = table.upsert(src, join_cols=["id"])
+        except ValueError as e:
+            result_or_error = e
+
+        def rows() -> list[tuple[int | None, str]]:
+            return sorted(((r["id"], r["name"]) for r in table.scan().to_arrow().to_pylist()), key=repr)
+
+        seed_rows = sorted(((r["id"], r["name"]) for r in seed), key=repr)
+        if flaw != "none":
+            event(f"rejected: {flaw}")
+            assert isinstance(result_or_error, ValueError)
+            expected_message = "NULL in join column" if flaw == "null" else "duplicate join key"
+            assert expected_message in str(result_or_error)
+            assert rows() == seed_rows
+            return
+
+        assert isinstance(result_or_error, UpsertResult)
+        new_name = dict(zip(src_ids, names, strict=True))
+        event("accepted")
+        if any(seed_ids.count(k) > 1 for k in src_ids):
+            event("accepted: a key matches a duplicated target key")
+        assert result_or_error.rows_updated == sum(1 for k in seed_ids if k in new_name)
+        assert result_or_error.rows_inserted == sum(1 for k in src_ids if k not in seed_ids)
+        expected = [(k, new_name.get(k, name)) for k, name in seed_rows]
+        expected += [(k, new_name[k]) for k in src_ids if k not in seed_ids]
+        assert rows() == sorted(expected, key=repr)
 
     @given(data=st.data())
     @settings(max_examples=20, deadline=None)

@@ -252,6 +252,8 @@ result = table.upsert(df, join_cols=["id"])          # merge
 print(result.rows_updated, result.rows_inserted)
 ```
 
+`upsert()` casts the source to the table's column types and matches rows with `=` on every join column. Each source row must have a distinct, non-NULL join key after that cast (`"1"` and `"01"` are the same INTEGER key), or `ValueError` is raised before anything is written. `rows_updated` counts target rows rewritten (a key matching several target rows counts each), and `rows_inserted` counts rows added. The counts are exact inside a transaction, or when no other connection writes the table during the upsert; a concurrent write can make them wrong, including a negative `rows_updated`.
+
 **Streaming writes** for memory-efficient ingestion:
 
 ```python

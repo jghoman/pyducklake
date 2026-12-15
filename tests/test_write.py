@@ -206,7 +206,7 @@ def test_append_empty_table_succeeds(table: Table) -> None:
 
 
 def test_upsert_with_null_in_join_col(catalog: Catalog) -> None:
-    """NULLs in join columns: NULL != NULL so they should be inserted as new rows."""
+    """A NULL join key never matches, so upsert rejects it instead of inserting a new copy every time (#120)."""
     # Use a table where id is nullable (required=False)
     schema = Schema(
         NestedField(field_id=1, name="id", field_type=IntegerType()),
@@ -226,11 +226,9 @@ def test_upsert_with_null_in_join_col(catalog: Catalog) -> None:
             "value": pa.array([77, 88], type=pa.int32()),
         }
     )
-    result = tbl.upsert(upsert_df, join_cols=["id"])
-    # NULL != NULL, so both should be inserts (no matches)
-    assert result.rows_inserted == 2
-    assert result.rows_updated == 0
-    assert tbl.scan().count() == 4
+    with pytest.raises(ValueError, match="NULL in join column"):
+        tbl.upsert(upsert_df, join_cols=["id"])
+    assert tbl.scan().count() == 2
 
 
 def test_overwrite_always_false_filter(table: Table) -> None:

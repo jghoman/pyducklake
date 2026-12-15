@@ -40,6 +40,14 @@ def _fold_identifier_case(name: str) -> str:
     return name.translate(_ASCII_LOWER)
 
 
+def _fetch_int(conn: duckdb.DuckDBPyConnection, sql: str) -> int:
+    """Run a statement that returns one integer and return it."""
+    row = conn.execute(sql).fetchone()
+    if row is None:
+        raise RuntimeError(f"statement returned no row: {sql}")
+    return int(row[0])
+
+
 @runtime_checkable
 class ArrowStreamExportable(Protocol):
     """Protocol for objects implementing the Arrow PyCapsule interface."""
@@ -54,7 +62,27 @@ __all__ = ["ArrowCompatible", "ArrowStreamExportable", "Table", "UpsertResult"]
 
 @dataclass(frozen=True)
 class UpsertResult:
-    """Result of an upsert operation."""
+    """Result of an upsert operation: what the upsert's MERGE did to the target table.
+
+    Attributes:
+        rows_updated: Target rows the MERGE rewrote. A source key matching
+            several target rows counts each of them. A rewrite counts even when
+            it leaves the values as they were. When every column is a join
+            column there is nothing to update, and this is 0.
+        rows_inserted: Rows added, one per source row whose key matched no
+            target row.
+
+    ``rows_inserted`` is the change in the table's row count across the MERGE
+    (an update deletes and re-inserts a row, so it does not change the count),
+    and ``rows_updated`` is the MERGE's count of actions minus
+    ``rows_inserted``. Inside a caller's transaction the counts and the MERGE
+    read the same snapshot and the counts are exact. Outside one they are
+    separate autocommit statements, so the counts are exact only if no other
+    connection writes the table between them; a concurrent write in that
+    window makes them wrong, and ``rows_updated`` can even come out negative.
+    DuckLake has no key constraints, so a concurrent writer can also add rows
+    with the same keys.
+    """
 
     rows_updated: int
     rows_inserted: int
@@ -508,13 +536,34 @@ class Table:
         Accepts ``pyarrow.Table`` or any object implementing the Arrow
         PyCapsule interface (``__arrow_c_stream__``).
 
-        Uses DuckDB's MERGE statement.
+        Uses DuckDB's MERGE statement. Source values are first cast to the
+        table's column types, as an INSERT would cast them, and rows match when
+        every join column is equal (``=``) as the table's type: the strings
+        ``"1"`` and ``"01"`` are the same INTEGER key, and UUID strings that
+        differ only in case are the same UUID. A value that cannot be cast
+        raises DuckDB's conversion error before anything is written.
 
         Source columns and ``join_cols`` are matched to table columns by name,
         ignoring ASCII case as DuckDB identifiers do, so column order does not
         matter. The source must have exactly the table's columns: a missing or
         extra column, or an empty, unknown or duplicate join column, raises
         ``ValueError`` before anything is written.
+
+        Each source row must have a distinct, non-NULL join key after the cast;
+        otherwise ``ValueError`` is raised before anything is written. Duplicate
+        keys would leave it undefined which source row wins, and a NULL key
+        never equals anything, so such a row would be inserted again on every
+        upsert. A NaN in a pandas float key column arrives as NULL and is
+        rejected. Duplicates are found by exact equality of the cast values:
+        with a non-default ``default_collation`` (for example ``nocase``),
+        string keys that are equal only under the collation are not detected,
+        though the MERGE matches them. Target rows are not checked: a source key
+        that matches several target rows updates all of them, and target rows
+        with a NULL key are never matched.
+
+        upsert does not open a transaction: inside a caller's transaction it
+        runs in it, otherwise its statements autocommit. See
+        :class:`UpsertResult` for the counts and when they are exact.
         """
         from pyducklake.catalog import quote_identifier
 
@@ -523,49 +572,99 @@ class Table:
         fqn = self.fully_qualified_name
 
         source_cols: list[str] = list(arrow_table.schema.names)
-        source_to_table, key_cols = self._resolve_upsert_columns(source_cols, join_cols)
-        table_to_source = {t: s for s, t in source_to_table.items()}
+        table_types = self._live_column_types()
+        source_to_table, key_cols = self._resolve_upsert_columns(source_cols, join_cols, list(table_types))
         key_set = set(key_cols)
+        quoted = {t: quote_identifier(t) for t in source_to_table.values()}
 
-        # Count rows before to determine updated vs inserted
-        count_before = self.scan().count()
+        # Every step reads the source cast to the table's column types and named
+        # as the table names them, so the key checks compare exactly the values
+        # the MERGE compares: "01" and "1" are one INTEGER key, and two UUID
+        # strings differing only in case are one UUID.
+        projection = ", ".join(
+            f"CAST(source.{quote_identifier(s)} AS {table_types[t]}) AS {quoted[t]}" for s, t in source_to_table.items()
+        )
+        source_sql = f"(SELECT {projection} FROM _pyducklake_tmp_upsert AS source)"
 
         conn.register("_pyducklake_tmp_upsert", arrow_table)
         try:
-            on_clause = " AND ".join(
-                f"target.{quote_identifier(col)} = source.{quote_identifier(table_to_source[col])}" for col in key_cols
-            )
+            self._reject_ambiguous_upsert_keys(conn, source_sql, key_cols)
 
-            update_set = ", ".join(
-                f"{quote_identifier(t)} = source.{quote_identifier(s)}"
-                for s, t in source_to_table.items()
-                if t not in key_set
-            )
+            on_clause = " AND ".join(f"target.{quoted[col]} = source.{quoted[col]}" for col in key_cols)
+            update_set = ", ".join(f"{q} = source.{q}" for t, q in quoted.items() if t not in key_set)
 
             # Explicit target column list: without it DuckDB maps INSERT values
             # onto the table positionally (#114).
-            target_list = ", ".join(quote_identifier(t) for t in source_to_table.values())
-            insert_values = ", ".join(f"source.{quote_identifier(s)}" for s in source_to_table)
+            target_list = ", ".join(quoted.values())
+            insert_values = ", ".join(f"source.{q}" for q in quoted.values())
 
-            merge_sql = f"MERGE INTO {fqn} AS target USING _pyducklake_tmp_upsert AS source ON {on_clause}"
+            merge_sql = f"MERGE INTO {fqn} AS target USING {source_sql} AS source ON {on_clause}"
             if update_set:
                 merge_sql += f" WHEN MATCHED THEN UPDATE SET {update_set}"
             merge_sql += f" WHEN NOT MATCHED THEN INSERT ({target_list}) VALUES ({insert_values})"
 
-            conn.execute(merge_sql)
+            # MERGE returns one count covering both actions, and DuckLake does
+            # not support MERGE ... RETURNING. An update is a delete plus an
+            # insert, so the net change in the table's row count is the number
+            # of rows inserted. count(*) on a committed DuckLake table is
+            # answered from metadata; with uncommitted writes to the table in
+            # the caller's transaction it scans.
+            count_sql = f"SELECT count(*) FROM {fqn}"
+            # The three statements should share one transaction so they read the
+            # same snapshot; outside a caller's transaction they autocommit one
+            # by one. Wrap them in the shared transaction helper once it is on
+            # main.
+            count_before = _fetch_int(conn, count_sql)
+            rows_merged = _fetch_int(conn, merge_sql)
+            count_after = _fetch_int(conn, count_sql)
         finally:
             conn.unregister("_pyducklake_tmp_upsert")
 
-        count_after = self.scan().count()
         rows_inserted = count_after - count_before
-        rows_updated = arrow_table.num_rows - rows_inserted
+        # Without WHEN MATCHED, matched rows take no action and are not in rows_merged.
+        return UpsertResult(rows_updated=rows_merged - rows_inserted, rows_inserted=rows_inserted)
 
-        return UpsertResult(rows_updated=rows_updated, rows_inserted=rows_inserted)
+    @staticmethod
+    def _reject_ambiguous_upsert_keys(conn: duckdb.DuckDBPyConnection, source: str, key_cols: list[str]) -> None:
+        """Raise ValueError if any source row has a NULL join column or shares its join key with another row.
+
+        ``source`` is the SQL for the source already cast to the table's types,
+        with columns named as in the table. Duplicates are found with GROUP BY,
+        which for non-NULL values of one type groups exactly as ``=`` compares
+        (NaN equals NaN, -0.0 equals 0.0). A self-join on ``=`` would push a
+        join filter into the Arrow scan, which pyarrow cannot evaluate on
+        ``string_view`` columns. A source value that cannot be cast to the
+        table's type raises DuckDB's conversion error here, before any write.
+        """
+        from pyducklake.catalog import quote_identifier
+
+        source_keys = [quote_identifier(col) for col in key_cols]
+        null_counts = conn.execute(
+            "SELECT " + ", ".join(f"count_if({src} IS NULL)" for src in source_keys) + f" FROM {source}"
+        ).fetchone()
+        if null_counts is None:
+            raise RuntimeError("NULL-key check returned no row")
+        null_cols = [col for col, n in zip(key_cols, null_counts, strict=True) if n]
+        if null_cols:
+            raise ValueError(
+                f"upsert source has NULL in join columns {null_cols}: "
+                "a NULL key matches no row, so the row would be inserted on every upsert"
+            )
+
+        duplicates: list[tuple[Any, ...]] = conn.execute(
+            f"SELECT {', '.join(source_keys)} FROM {source} GROUP BY ALL HAVING count(*) > 1 ORDER BY ALL LIMIT 5"
+        ).fetchall()
+        if duplicates:
+            shown = ", ".join("(" + ", ".join(repr(v) for v in key) + ")" for key in duplicates)
+            raise ValueError(
+                f"upsert source has duplicate join keys on {key_cols}, so the winning row is ambiguous; "
+                f"duplicated keys (up to 5): {shown}"
+            )
 
     def _resolve_upsert_columns(
-        self, source_cols: list[str], join_cols: tuple[str, ...] | list[str]
+        self, source_cols: list[str], join_cols: tuple[str, ...] | list[str], table_cols: list[str]
     ) -> tuple[dict[str, str], list[str]]:
-        """Match source and join columns to the table's current columns.
+        """Match source and join columns to the table's current columns, given in table order.
 
         Returns the source-to-table column name mapping, in table column order,
         and the join columns spelled as in the table. Raises ValueError unless
@@ -587,7 +686,6 @@ class Table:
         if duplicates:
             raise ValueError(f"upsert source has duplicate columns (ignoring ASCII case): {duplicates}")
 
-        table_cols = self._live_column_names()
         table_by_key = {_fold_identifier_case(col): col for col in table_cols}
         missing = [col for col in table_cols if _fold_identifier_case(col) not in source_by_key]
         extra = [col for col in source_cols if _fold_identifier_case(col) not in table_by_key]
@@ -614,21 +712,25 @@ class Table:
         source_to_table = {source_by_key[_fold_identifier_case(col)]: col for col in table_cols}
         return source_to_table, key_cols
 
-    def _live_column_names(self) -> list[str]:
-        """Current column names in table order, read from the catalog rather than the cached schema.
+    def _live_column_types(self) -> dict[str, str]:
+        """Current column names mapped to DuckDB type strings, in table order, read from the catalog.
 
-        Raises NoSuchTableError if the table no longer exists under this name.
+        The type strings are as DuckDB reports them and can be used verbatim in
+        a CAST (checked for nested, decimal, timestamp, VARIANT and GEOMETRY
+        types). Raises NoSuchTableError if the table no longer exists under
+        this name.
         """
         wanted = tuple(_fold_identifier_case(part) for part in (self._catalog.name, self.namespace, self.name))
         # SQL lower() folds Unicode too, so it only narrows the rows; the ASCII-only match is done here.
-        rows: list[tuple[str, str, str, str]] = self._catalog.connection.execute(
-            "SELECT table_catalog, table_schema, table_name, column_name FROM information_schema.columns "
+        rows: list[tuple[str, str, str, str, str]] = self._catalog.connection.execute(
+            "SELECT table_catalog, table_schema, table_name, column_name, data_type "
+            "FROM information_schema.columns "
             "WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?) "
             "AND lower(table_name) = lower(?) "
             "ORDER BY ordinal_position",
             [self._catalog.name, self.namespace, self.name],
         ).fetchall()
-        columns = [row[3] for row in rows if tuple(_fold_identifier_case(part) for part in row[:3]) == wanted]
+        columns = {row[3]: row[4] for row in rows if tuple(_fold_identifier_case(part) for part in row[:3]) == wanted}
         if not columns:
             raise NoSuchTableError(f"Table does not exist: {self.namespace}.{self.name}")
         return columns

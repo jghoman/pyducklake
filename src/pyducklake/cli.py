@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 import click
@@ -326,16 +327,52 @@ def expire_snapshots(
         cat.close()
 
 
+_CHECKPOINT_PROMPT = (
+    "This runs the full DuckLake maintenance pass for the whole catalog and permanently deletes "
+    "unreferenced .parquet files under the data path older than delete_older_than (default 2 days), "
+    "including other catalogs' or tools' files there. Use 'compact' for non-destructive compaction. Continue?"
+)
+
+
+def _stdin_is_tty() -> bool:
+    return sys.stdin.isatty()
+
+
 @cli.command("checkpoint")
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    help="Run without the confirmation prompt (required when stdin is not a terminal).",
+)
 @click.pass_context
-def checkpoint(ctx: click.Context) -> None:
-    """Run all maintenance operations."""
+def checkpoint(ctx: click.Context, yes: bool) -> None:
+    """Run the full DuckLake maintenance pass for the whole catalog.
+
+    Flushes inlined data, expires snapshots older than the catalog option
+    expire_older_than (skipped when unset), merges and rewrites data files,
+    then permanently deletes files scheduled for deletion and unreferenced
+    .parquet files under the data path (subdirectories included) older than
+    delete_older_than (default 2 days). Unreferenced files include live data
+    of any other catalog or tool sharing the data path. Expired snapshots and
+    deleted files cannot be recovered.
+
+    Asks for confirmation on a terminal unless --yes is given; without
+    --yes and with stdin not a terminal (piped or redirected), refuses with
+    a usage error. Use 'compact' for non-destructive compaction.
+    """
+    if not yes:
+        if not _stdin_is_tty():
+            raise click.UsageError(
+                "Refusing to run checkpoint without --yes: stdin is not a terminal, "
+                "so the confirmation prompt cannot be answered interactively."
+            )
+        click.confirm(_CHECKPOINT_PROMPT, abort=True)
     cat = _open_catalog(ctx)
     try:
-        from pyducklake.catalog import escape_string_literal
+        from pyducklake.maintenance import _checkpoint_catalog  # pyright: ignore[reportPrivateUsage]
 
-        cat_name = escape_string_literal(cat.name)
-        cat.connection.execute(f"CALL ducklake_merge_adjacent_files('{cat_name}')")
+        _checkpoint_catalog(cat)
         click.echo("Checkpoint complete.")
     finally:
         cat.close()

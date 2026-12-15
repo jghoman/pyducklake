@@ -517,6 +517,35 @@ class TestTimeTravel:
 
 
 # ---------------------------------------------------------------------------
+# Property: checkpoint preserves current table contents
+# ---------------------------------------------------------------------------
+
+
+class TestCheckpointPreservesContents:
+    @given(data=st.data())
+    @settings(max_examples=10, deadline=None)
+    def test_checkpoint_preserves_rows(self, data: st.DataObject) -> None:
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+        n_appends = data.draw(st.integers(min_value=1, max_value=4))
+        for _ in range(n_appends):
+            table.append(data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=0, max_rows=30)))
+        threshold = data.draw(st.integers(min_value=-(2**31), max_value=2**31 - 1))
+        table.delete(f'"value" > {threshold}')
+
+        def _rows() -> list[tuple[object, ...]]:
+            result = table.scan().to_arrow()
+            return sorted(
+                zip(*(result.column(c).to_pylist() for c in ("id", "name", "value")), strict=True),
+                key=repr,
+            )
+
+        before = _rows()
+        table.maintenance().checkpoint()
+        assert _rows() == before
+
+
+# ---------------------------------------------------------------------------
 # Property: to_arrow_dataset() is pinned at call time and re-scannable
 # ---------------------------------------------------------------------------
 

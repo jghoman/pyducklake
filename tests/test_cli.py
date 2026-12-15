@@ -247,22 +247,56 @@ def test_checkpoint_command_with_yes(runner: CliRunner, meta_db: str, data_dir: 
 def test_checkpoint_command_without_yes_noninteractive_aborts(
     runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema
 ) -> None:
-    """No --yes and no input on stdin: non-zero exit, nothing changed."""
+    """No --yes and no input on stdin: usage error, nothing changed."""
     orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
 
     result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"])
-    assert result.exit_code != 0
+    assert result.exit_code == 2
+    assert "stdin is not a terminal" in result.output
     assert "Checkpoint complete." not in result.output
 
     assert _checkpoint_state(meta_db, data_dir) == (0, [(1, "a"), (2, "b")])
     assert orphan.exists()
 
 
-def test_checkpoint_command_prompt_declined(
-    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema
+@pytest.mark.parametrize("answer", ["y\n", "yes\n"])
+def test_checkpoint_command_without_yes_redirected_affirmative_refused(
+    runner: CliRunner,
+    meta_db: str,
+    data_dir: str,
+    simple_schema: Schema,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
 ) -> None:
-    """Answering "n" at the prompt aborts without changes."""
+    """An affirmative answer piped into non-TTY stdin is not a confirmation: usage error before the catalog opens."""
     orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+
+    def _no_open(ctx: object) -> object:
+        raise AssertionError("catalog opened before the non-TTY check")
+
+    with monkeypatch.context() as m:
+        m.setattr("pyducklake.cli._open_catalog", _no_open)
+        result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"], input=answer)
+    assert result.exit_code == 2, result.output
+    assert "Error: Refusing to run checkpoint without --yes: stdin is not a terminal" in result.output
+    assert "Continue?" not in result.output
+    assert "Checkpoint complete." not in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (0, [(1, "a"), (2, "b")])
+    assert orphan.exists()
+
+
+def _simulate_tty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CliRunner's stdin is never a TTY; pretend it is to exercise the interactive prompt."""
+    monkeypatch.setattr("pyducklake.cli._stdin_is_tty", lambda: True)
+
+
+def test_checkpoint_command_prompt_declined(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Answering "n" at the prompt on a terminal aborts without changes."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+    _simulate_tty(monkeypatch)
 
     result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"], input="n\n")
     assert result.exit_code != 0
@@ -274,9 +308,11 @@ def test_checkpoint_command_prompt_declined(
 
 
 def test_checkpoint_command_prompt_accepted(
-    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Answering "y" at the prompt on a terminal runs the pass."""
     orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+    _simulate_tty(monkeypatch)
 
     result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"], input="y\n")
     assert result.exit_code == 0, result.output

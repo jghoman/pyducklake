@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 import click
@@ -333,15 +334,19 @@ _CHECKPOINT_PROMPT = (
 )
 
 
+def _stdin_is_tty() -> bool:
+    return sys.stdin.isatty()
+
+
 @cli.command("checkpoint")
-@click.confirmation_option(
+@click.option(
     "--yes",
     "-y",
-    prompt=_CHECKPOINT_PROMPT,
-    help="Run without the confirmation prompt (required when stdin is not interactive).",
+    is_flag=True,
+    help="Run without the confirmation prompt (required when stdin is not a terminal).",
 )
 @click.pass_context
-def checkpoint(ctx: click.Context) -> None:
+def checkpoint(ctx: click.Context, yes: bool) -> None:
     """Run the full DuckLake maintenance pass for the whole catalog.
 
     Flushes inlined data, expires snapshots older than the catalog option
@@ -352,9 +357,17 @@ def checkpoint(ctx: click.Context) -> None:
     of any other catalog or tool sharing the data path. Expired snapshots and
     deleted files cannot be recovered.
 
-    Asks for confirmation unless --yes is given. Use 'compact' for
-    non-destructive compaction.
+    Asks for confirmation on a terminal unless --yes is given; without
+    --yes and with stdin not a terminal (piped or redirected), refuses with
+    a usage error. Use 'compact' for non-destructive compaction.
     """
+    if not yes:
+        if not _stdin_is_tty():
+            raise click.UsageError(
+                "Refusing to run checkpoint without --yes: stdin is not a terminal, "
+                "so the confirmation prompt cannot be answered interactively."
+            )
+        click.confirm(_CHECKPOINT_PROMPT, abort=True)
     cat = _open_catalog(ctx)
     try:
         from pyducklake.maintenance import _checkpoint_catalog  # pyright: ignore[reportPrivateUsage]

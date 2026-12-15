@@ -62,6 +62,15 @@ class _CdcTimeBounds:
     end: datetime | None
 
 
+def _is_numpy_bool(value: object) -> bool:
+    """Whether ``value`` is a numpy bool scalar, detected without importing numpy.
+
+    Before numpy 2.3 its ``__index__`` converts to 0/1 (with a DeprecationWarning) instead of raising.
+    The class is ``numpy.bool`` on numpy 2 and ``numpy.bool_`` on numpy 1.
+    """
+    return any(cls.__module__ == "numpy" and cls.__name__ in ("bool", "bool_") for cls in type(value).__mro__)
+
+
 class Table:
     """Represents a loaded Ducklake table."""
 
@@ -797,18 +806,35 @@ class Table:
         """
         if value is None:
             return None
-        if isinstance(value, bool) or not isinstance(value, SupportsIndex):
+        if isinstance(value, bool) or _is_numpy_bool(value) or not isinstance(value, SupportsIndex):
             raise TypeError(f"{name} must be an int snapshot id, got {type(value).__name__}")
         try:
             return int(operator.index(value))
-        except TypeError:  # e.g. numpy.bool_, whose __index__ refuses
+        except TypeError:  # e.g. an __index__ that refuses
             raise TypeError(f"{name} must be an int snapshot id, got {type(value).__name__}") from None
 
     @staticmethod
     def _cdc_timestamp(name: str, value: object) -> datetime | None:
-        if value is None or isinstance(value, datetime):
-            return value
-        raise TypeError(f"{name} must be a datetime, got {type(value).__name__}")
+        """Rebuild a datetime as an exact ``datetime``.
+
+        The result is rendered into the CDC SQL, so a subclass must not reach it:
+        an overridden ``isoformat`` could control the SQL text.
+        """
+        if value is None:
+            return None
+        if not isinstance(value, datetime):
+            raise TypeError(f"{name} must be a datetime, got {type(value).__name__}")
+        return datetime(
+            value.year,
+            value.month,
+            value.day,
+            value.hour,
+            value.minute,
+            value.second,
+            value.microsecond,
+            value.tzinfo,
+            fold=value.fold,
+        )
 
     @staticmethod
     def _validate_cdc_bounds(

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import textwrap
 from collections.abc import Callable
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
 from enum import IntEnum
 from pathlib import Path
@@ -195,6 +195,113 @@ def test_table_insertions_with_aware_bounds(catalog: Catalog, table: Table) -> N
     assert result.to_arrow().column("id").to_pylist() == [1]
 
 
+_SQL_PAYLOAD = "1970-01-01 00:00:00+00'::TIMESTAMPTZ, now()) --"
+
+
+class _SneakyDatetime(datetime):
+    """A datetime subclass whose string renderings carry SQL."""
+
+    def isoformat(self, sep: str = "T", timespec: str = "auto") -> str:
+        return _SQL_PAYLOAD
+
+    def __str__(self) -> str:
+        return _SQL_PAYLOAD
+
+    def __format__(self, format_spec: str) -> str:
+        return _SQL_PAYLOAD
+
+
+def _sneaky(value: datetime) -> _SneakyDatetime:
+    return _SneakyDatetime(
+        value.year,
+        value.month,
+        value.day,
+        value.hour,
+        value.minute,
+        value.second,
+        value.microsecond,
+        value.tzinfo,
+        fold=value.fold,
+    )
+
+
+def test_cdc_datetime_subclass_cannot_inject_sql(table: Table) -> None:
+    """A datetime subclass with its own isoformat must not control the SQL text, for either bound."""
+    start = table.current_snapshot()
+    assert start is not None
+    table.append(_make_arrow_table([1], ["alice"]))
+    end = table.current_snapshot()
+    assert end is not None
+    table.append(_make_arrow_table([2], ["bob"]))
+
+    for fn in (table.table_insertions, table.table_deletions, table.table_changes):
+        expected = fn(start_time=start.timestamp, end_time=end.timestamp).to_arrow()
+        sneaky_start = fn(start_time=_sneaky(start.timestamp), end_time=end.timestamp).to_arrow()
+        sneaky_end = fn(start_time=start.timestamp, end_time=_sneaky(end.timestamp)).to_arrow()
+        assert sneaky_start.equals(expected), fn.__name__
+        assert sneaky_end.equals(expected), fn.__name__
+    ids = table.table_insertions(start_time=start.timestamp, end_time=end.timestamp).to_arrow()
+    assert ids.column("id").to_pylist() == [1]
+
+
+def test_cdc_timestamp_normalizes_to_plain_datetime() -> None:
+    """Accepted timestamps become exact datetimes with the same fields, tzinfo and fold."""
+    tz = timezone(timedelta(hours=-3))
+    for original in (
+        _SneakyDatetime(2024, 11, 3, 1, 30, 15, 123456, tz, fold=1),
+        _SneakyDatetime(2024, 11, 3, 1, 30, 15, 123456, None, fold=1),
+    ):
+        for name in ("start_time", "end_time"):
+            result = Table._cdc_timestamp(name, original)
+            assert type(result) is datetime
+            assert result == original
+            assert result.tzinfo is original.tzinfo
+            assert result.fold == 1
+            assert result.isoformat() == datetime.isoformat(original)
+
+
+def test_cdc_hostile_tzinfo_cannot_inject_sql(table: Table) -> None:
+    """A tzinfo whose names and offset type render SQL cannot reach the SQL text."""
+
+    class SneakyDelta(timedelta):
+        def __str__(self) -> str:
+            return _SQL_PAYLOAD
+
+        def __repr__(self) -> str:
+            return _SQL_PAYLOAD
+
+    class SneakyTz(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            return SneakyDelta(0)
+
+        def dst(self, dt: datetime | None) -> timedelta:
+            return SneakyDelta(0)
+
+        def tzname(self, dt: datetime | None) -> str:
+            return _SQL_PAYLOAD
+
+    start = table.current_snapshot()
+    assert start is not None
+    table.append(_make_arrow_table([1], ["alice"]))
+    end = table.current_snapshot()
+    assert end is not None
+    table.append(_make_arrow_table([2], ["bob"]))
+
+    start_utc = start.timestamp.astimezone(UTC)
+    end_utc = end.timestamp.astimezone(UTC)
+    expected = table.table_insertions(start_time=start_utc, end_time=end_utc).to_arrow()
+    assert expected.column("id").to_pylist() == [1]
+    hostile_start = start_utc.replace(tzinfo=SneakyTz())
+    hostile_end = end_utc.replace(tzinfo=SneakyTz())
+    assert table.table_insertions(start_time=hostile_start, end_time=end_utc).to_arrow().equals(expected)
+    assert table.table_insertions(start_time=start_utc, end_time=hostile_end).to_arrow().equals(expected)
+    assert (
+        table.table_insertions(start_time=_sneaky(hostile_start), end_time=_sneaky(hostile_end))
+        .to_arrow()
+        .equals(expected)
+    )
+
+
 def test_table_changes_mixed_bounds_raises(table: Table) -> None:
     with pytest.raises(ValueError, match="Cannot mix"):
         table.table_changes(
@@ -301,6 +408,21 @@ def test_cdc_numpy_bool_snapshot_bound_raises(table: Table) -> None:
         table.table_insertions(np.bool_(True))
     with pytest.raises(TypeError, match="end_snapshot must be an int"):
         table.table_insertions(0, np.bool_(True))
+
+
+@pytest.mark.parametrize("type_name", ["bool", "bool_"])
+def test_cdc_numpy_bool_lookalike_snapshot_bound_raises(table: Table, type_name: str) -> None:
+    """numpy < 2.3 bool scalars convert through ``__index__``; they are rejected by type, without numpy."""
+
+    def index(self: object) -> int:
+        return 1
+
+    lookalike = type(type_name, (), {"__module__": "numpy", "__index__": index})
+
+    with pytest.raises(TypeError, match=f"start_snapshot must be an int snapshot id, got {type_name}"):
+        table.table_insertions(lookalike())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=f"end_snapshot must be an int snapshot id, got {type_name}"):
+        table.table_insertions(0, lookalike())  # type: ignore[arg-type]
 
 
 def test_cdc_snapshot_bound_whose_index_refuses_raises(table: Table) -> None:

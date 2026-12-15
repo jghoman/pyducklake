@@ -443,6 +443,77 @@ class TestUpsertInvariants:
 
 
 # ---------------------------------------------------------------------------
+# Property: CDC update pairs replay the update history
+# ---------------------------------------------------------------------------
+
+
+class TestCdcUpdatePairs:
+    @given(data=st.data())
+    @settings(max_examples=25, deadline=None)
+    def test_update_pairs_replay_model(self, data: st.DataObject) -> None:
+        """Applying each (old, new) pair in order reproduces every intermediate and the final state."""
+        cat, _ = _fresh_catalog()
+        if data.draw(st.booleans(), label="parquet"):
+            cat.set_option("data_inlining_row_limit", "0")
+        table = cat.create_table("t", _TEST_SCHEMA)
+        n_rows = data.draw(st.integers(min_value=1, max_value=5), label="n_rows")
+        model: dict[int, tuple[str, int]] = {i: (f"n{i}", i) for i in range(n_rows)}
+        table.append(
+            pa.table(
+                {
+                    "id": pa.array(list(model), type=pa.int32()),
+                    "name": pa.array([v[0] for v in model.values()], type=pa.string()),
+                    "value": pa.array([v[1] for v in model.values()], type=pa.int32()),
+                }
+            )
+        )
+        start = table.current_snapshot()
+        assert start is not None
+
+        expected_pairs: list[tuple[int, tuple[str, int], tuple[str, int]]] = []
+        n_ops = data.draw(st.integers(min_value=1, max_value=6), label="n_ops")
+        for op in range(n_ops):
+            ids = data.draw(
+                st.lists(st.integers(min_value=0, max_value=n_rows - 1), min_size=1, max_size=n_rows, unique=True),
+                label=f"ids_{op}",
+            )
+            new_values = data.draw(
+                st.lists(st.integers(min_value=0, max_value=3), min_size=len(ids), max_size=len(ids)),
+                label=f"values_{op}",
+            )
+            for i, v in sorted(zip(ids, new_values, strict=True)):
+                new = (f"op{op}", v)
+                expected_pairs.append((i, model[i], new))
+                model[i] = new
+            table.upsert(
+                pa.table(
+                    {
+                        "id": pa.array(ids, type=pa.int32()),
+                        "name": pa.array([f"op{op}"] * len(ids), type=pa.string()),
+                        "value": pa.array(new_values, type=pa.int32()),
+                    }
+                ),
+                join_cols=["id"],
+            )
+
+        pairs = table.table_changes(start.snapshot_id + 1).updates()
+
+        # Rows were appended in id order, so rowid order equals id order within each snapshot.
+        assert [(new["id"], (old["name"], old["value"]), (new["name"], new["value"])) for old, new in pairs] == (
+            expected_pairs
+        )
+        replay: dict[int, tuple[str, int]] = {i: (f"n{i}", i) for i in range(n_rows)}
+        for old, new in pairs:
+            assert old["id"] == new["id"]
+            assert (old["snapshot_id"], old["rowid"]) == (new["snapshot_id"], new["rowid"])
+            assert replay[old["id"]] == (old["name"], old["value"])
+            replay[new["id"]] = (new["name"], new["value"])
+        assert replay == model
+        final = table.scan().to_arrow()
+        assert {r["id"]: (r["name"], r["value"]) for r in final.to_pylist()} == model
+
+
+# ---------------------------------------------------------------------------
 # Property: time travel returns old data
 # ---------------------------------------------------------------------------
 
@@ -464,6 +535,36 @@ class TestTimeTravel:
 
         old_count = table.scan(snapshot_id=snap.snapshot_id).count()
         assert old_count == df1.num_rows
+
+
+# ---------------------------------------------------------------------------
+# Property: to_arrow_dataset() is pinned at call time and re-scannable
+# ---------------------------------------------------------------------------
+
+
+class TestArrowDatasetSnapshot:
+    @given(data=st.data())
+    @settings(max_examples=15)
+    def test_dataset_matches_scan_and_ignores_later_writes(self, data: st.DataObject) -> None:
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+        df1 = data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=0, max_rows=30))
+        table.append(df1)
+        threshold = data.draw(st.integers(min_value=-(2**31), max_value=2**31 - 1))
+        scan = table.scan().filter(GreaterThan("value", threshold))
+        expected = scan.to_arrow().sort_by("id")
+
+        dataset = scan.to_arrow_dataset()
+        full = table.to_arrow_dataset()
+
+        df2 = data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=1, max_rows=30))
+        table.append(df2)
+        table.delete(AlwaysTrue())
+
+        for _ in range(2):
+            assert dataset.count_rows() == expected.num_rows
+            assert dataset.to_table().sort_by("id").equals(expected)
+            assert full.count_rows() == df1.num_rows
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +590,34 @@ class TestSchemaEvolution:
         result_sorted = result.sort_by("id")
         df_sorted = df.sort_by("id")
         assert result_sorted.column("id").to_pylist() == df_sorted.column("id").to_pylist()
+
+
+# ---------------------------------------------------------------------------
+# Property: Schema field lookups reject bool and other non-str/int arguments
+# ---------------------------------------------------------------------------
+
+
+class TestSchemaFindFieldArgumentType:
+    @given(
+        value=st.one_of(
+            st.booleans(),
+            st.none(),
+            st.floats(allow_nan=False),
+            st.binary(),
+            st.lists(st.integers(min_value=0, max_value=3), max_size=3),
+        )
+    )
+    @settings(max_examples=50)
+    def test_non_str_or_bool_argument_raises_type_error(self, value: object) -> None:
+        # Field ids 0 and 1 exist, so a bool silently coerced to an id would match.
+        schema = Schema(
+            NestedField(field_id=0, name="zero", field_type=IntegerType()),
+            NestedField(field_id=1, name="one", field_type=StringType()),
+        )
+        with pytest.raises(TypeError, match="must be str or int, got"):
+            schema.find_field(value)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="must be int, got"):
+            schema.find_column_name(value)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------

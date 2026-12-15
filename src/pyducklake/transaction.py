@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import duckdb
@@ -47,6 +49,67 @@ def _connection_in_transaction(conn: duckdb.DuckDBPyConnection) -> bool:
     except duckdb.TransactionException:
         return True
     return first == second
+
+
+@contextmanager
+def join_or_begin_transaction(conn: duckdb.DuckDBPyConnection) -> Iterator[None]:
+    """Run the statements in the ``with`` body atomically on ``conn``.
+
+    If a transaction is already open on ``conn`` (a :class:`Transaction` or a
+    raw ``BEGIN``), the body joins it: nothing is begun, committed or rolled
+    back here, and atomicity is the caller's.  If the body raises, the caller
+    must roll its transaction back, not commit it: whether DuckDB has aborted
+    the transaction depends on the error, and a commit would keep whatever
+    statements succeeded.  A note saying so is added to the exception.
+
+    Otherwise the body runs in a new transaction that is committed when the
+    body completes and rolled back when it raises; the body's exception is
+    re-raised.  A failed ``COMMIT`` raises from here.  After either failure,
+    if a transaction is still open on ``conn``, one more ``ROLLBACK`` is
+    tried, so later statements do not silently join a stale transaction; if
+    that fails too, a note on the exception says so.
+    """
+    if _connection_in_transaction(conn):
+        try:
+            yield
+        except BaseException as exc:
+            exc.add_note("The enclosing transaction must be rolled back, not committed.")
+            raise
+        return
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        yield
+    except BaseException as exc:
+        try:
+            conn.execute("ROLLBACK")
+        except duckdb.Error as rollback_exc:
+            exc.add_note(f"ROLLBACK after this error also failed: {rollback_exc}")
+            _close_stale_transaction(conn, exc)
+        raise
+    try:
+        conn.execute("COMMIT")
+    except BaseException as exc:
+        _close_stale_transaction(conn, exc)
+        raise
+
+
+def _close_stale_transaction(conn: duckdb.DuckDBPyConnection, exc: BaseException) -> None:
+    """Roll back a transaction left open on ``conn`` by a failed COMMIT or ROLLBACK.
+
+    Failures are recorded as notes on ``exc``, the error being propagated.
+    """
+    try:
+        if not _connection_in_transaction(conn):
+            return
+        conn.execute("ROLLBACK")
+    except duckdb.Error as retry_exc:
+        exc.add_note(f"Retrying ROLLBACK failed: {retry_exc}")
+    try:
+        still_open = _connection_in_transaction(conn)
+    except duckdb.Error:
+        still_open = True
+    if still_open:
+        exc.add_note("The connection still has an open transaction; roll it back before using the catalog again.")
 
 
 class Transaction:

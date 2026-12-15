@@ -6,6 +6,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, cast
 
 import duckdb
 import pyarrow as pa
@@ -13,7 +14,7 @@ import pytest
 
 from pyducklake import Catalog, DucklakeError, Schema, Table, TransactionAlreadyActiveError
 from pyducklake.expressions import EqualTo
-from pyducklake.transaction import _connection_in_transaction
+from pyducklake.transaction import _connection_in_transaction, join_or_begin_transaction
 from pyducklake.types import IntegerType, NestedField, StringType
 
 
@@ -338,6 +339,232 @@ def test_transaction_begin_allowed_after_failed_commit(catalog: Catalog, table: 
     # DuckDB ends the transaction on a failed COMMIT, so the connection is free.
     assert _connection_in_transaction(catalog.connection) is False
     catalog.begin_transaction().rollback()
+
+
+# -- join_or_begin_transaction (#115) -----------------------------------------
+
+
+def _ids(table: Table) -> list[int]:
+    ids: list[Any] = table.scan().to_arrow().column("id").to_pylist()
+    return sorted(int(i) for i in ids)
+
+
+def test_join_or_begin_commits_all_statements_as_one_snapshot(catalog: Catalog, table: Table) -> None:
+    table.append(_make_df([1, 2], ["alice", "bob"], [10, 20]))
+    conn = catalog.connection
+    fqn = table.fully_qualified_name
+    snapshots_before = len(table.snapshots())
+
+    with join_or_begin_transaction(conn):
+        assert _connection_in_transaction(conn) is True
+        conn.execute(f"DELETE FROM {fqn}")
+        conn.execute(f"INSERT INTO {fqn} VALUES (3, 'carol', 30)")
+
+    assert _connection_in_transaction(conn) is False
+    assert _ids(table) == [3]
+    assert len(table.snapshots()) == snapshots_before + 1
+
+
+def test_join_or_begin_rolls_back_and_reraises_on_failed_statement(catalog: Catalog, table: Table) -> None:
+    table.append(_make_df([1, 2], ["alice", "bob"], [10, 20]))
+    conn = catalog.connection
+    fqn = table.fully_qualified_name
+    snapshots_before = len(table.snapshots())
+
+    with pytest.raises(duckdb.ConstraintException, match="NOT NULL"):
+        with join_or_begin_transaction(conn):
+            conn.execute(f"DELETE FROM {fqn}")
+            conn.execute(f"INSERT INTO {fqn} VALUES (NULL, 'carol', 30)")
+
+    assert _connection_in_transaction(conn) is False
+    assert _ids(table) == [1, 2]
+    assert len(table.snapshots()) == snapshots_before
+    # The connection is usable afterwards.
+    table.append(_make_df([3], ["carol"], [30]))
+    assert _ids(table) == [1, 2, 3]
+
+
+def test_join_or_begin_rolls_back_on_non_duckdb_exception(catalog: Catalog, table: Table) -> None:
+    table.append(_make_df([1], ["alice"], [10]))
+    conn = catalog.connection
+    error = RuntimeError("boom")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        with join_or_begin_transaction(conn):
+            conn.execute(f"DELETE FROM {table.fully_qualified_name}")
+            raise error
+
+    assert excinfo.value is error
+    assert _connection_in_transaction(conn) is False
+    assert _ids(table) == [1]
+
+
+def test_join_or_begin_failed_rollback_keeps_original_error(catalog: Catalog, table: Table) -> None:
+    conn = catalog.connection
+    error = RuntimeError("boom")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        with join_or_begin_transaction(conn):
+            conn.execute("COMMIT")  # ends the transaction, so the ROLLBACK fails
+            raise error
+
+    assert excinfo.value is error
+    assert any("ROLLBACK after this error also failed" in note for note in excinfo.value.__notes__)
+    assert _connection_in_transaction(conn) is False
+
+
+def test_join_or_begin_failed_commit_raises_and_frees_connection(catalog: Catalog, table: Table) -> None:
+    table.append(_make_df([1, 2], ["alice", "bob"], [10, 20]))
+    conn = catalog.connection
+    fqn = table.fully_qualified_name
+
+    with pytest.raises(duckdb.TransactionException, match="conflict"):
+        with join_or_begin_transaction(conn):
+            conn.execute(f"DELETE FROM {fqn}")
+            # A concurrent delete committed on another cursor makes our COMMIT conflict.
+            conn.cursor().execute(f"DELETE FROM {fqn} WHERE id = 1")
+
+    # DuckDB ends the transaction on a failed COMMIT; nothing of ours landed.
+    assert _connection_in_transaction(conn) is False
+    assert _ids(table) == [2]
+    with join_or_begin_transaction(conn):
+        conn.execute(f"INSERT INTO {fqn} VALUES (3, 'carol', 30)")
+    assert _ids(table) == [2, 3]
+
+
+class _FailingStatements:
+    """Connection proxy that fails the given statements without running them.
+
+    ``failures`` maps an upper-cased statement (``"COMMIT"``, ``"ROLLBACK"``)
+    to how many times it fails before it is passed through; ``-1`` fails it
+    every time.  Simulates a COMMIT or ROLLBACK that errors and leaves the
+    transaction open.
+    """
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection, failures: dict[str, int]) -> None:
+        self._conn = conn
+        self._failures = dict(failures)
+
+    def execute(self, sql: str, *args: Any, **kwargs: Any) -> duckdb.DuckDBPyConnection:
+        key = sql.strip().upper()
+        remaining = self._failures.get(key, 0)
+        if remaining != 0:
+            self._failures[key] = remaining - 1
+            raise duckdb.TransactionException(f"injected {key} failure")
+        return self._conn.execute(sql, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+def _failing(conn: duckdb.DuckDBPyConnection, failures: dict[str, int]) -> duckdb.DuckDBPyConnection:
+    return cast(duckdb.DuckDBPyConnection, _FailingStatements(conn, failures))
+
+
+def test_join_or_begin_retries_rollback_left_open(catalog: Catalog, table: Table) -> None:
+    table.append(_make_df([1], ["alice"], [10]))
+    real = catalog.connection
+    conn = _failing(real, {"ROLLBACK": 1})
+    error = RuntimeError("boom")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        with join_or_begin_transaction(conn):
+            conn.execute(f"DELETE FROM {table.fully_qualified_name}")
+            raise error
+
+    assert excinfo.value is error
+    assert any("ROLLBACK after this error also failed" in note for note in excinfo.value.__notes__)
+    # The retry closed the stale transaction, so later writes autocommit again.
+    assert _connection_in_transaction(real) is False
+    assert _ids(table) == [1]
+
+
+def test_join_or_begin_notes_transaction_left_open_after_rollback_retry(catalog: Catalog, table: Table) -> None:
+    real = catalog.connection
+    conn = _failing(real, {"ROLLBACK": -1})
+    error = RuntimeError("boom")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        with join_or_begin_transaction(conn):
+            raise error
+
+    assert excinfo.value is error
+    assert any("still has an open transaction" in note for note in excinfo.value.__notes__)
+    assert _connection_in_transaction(real) is True
+    real.execute("ROLLBACK")
+
+
+def test_join_or_begin_rolls_back_commit_failure_left_open(catalog: Catalog, table: Table) -> None:
+    table.append(_make_df([1], ["alice"], [10]))
+    real = catalog.connection
+    conn = _failing(real, {"COMMIT": 1})
+
+    with pytest.raises(duckdb.TransactionException, match="injected COMMIT failure"):
+        with join_or_begin_transaction(conn):
+            conn.execute(f"DELETE FROM {table.fully_qualified_name}")
+
+    assert _connection_in_transaction(real) is False
+    assert _ids(table) == [1]
+
+
+def test_join_or_begin_notes_transaction_left_open_after_commit_failure(catalog: Catalog, table: Table) -> None:
+    real = catalog.connection
+    conn = _failing(real, {"COMMIT": 1, "ROLLBACK": -1})
+
+    with pytest.raises(duckdb.TransactionException, match="injected COMMIT failure") as excinfo:
+        with join_or_begin_transaction(conn):
+            pass
+
+    assert any("still has an open transaction" in note for note in excinfo.value.__notes__)
+    assert _connection_in_transaction(real) is True
+    real.execute("ROLLBACK")
+
+
+def test_join_or_begin_joins_open_transaction_without_finalizing_it(catalog: Catalog, table: Table) -> None:
+    table.append(_make_df([1], ["alice"], [10]))
+    conn = catalog.connection
+    txn = catalog.begin_transaction()
+
+    with join_or_begin_transaction(conn):
+        conn.execute(f"INSERT INTO {table.fully_qualified_name} VALUES (2, 'bob', 20)")
+
+    # Still the caller's transaction: not committed, and the caller decides.
+    assert _connection_in_transaction(conn) is True
+    assert txn.is_active is True
+    txn.rollback()
+    assert _ids(table) == [1]
+
+
+def test_join_or_begin_joins_user_begin(catalog: Catalog, table: Table) -> None:
+    conn = catalog.connection
+    conn.execute("BEGIN TRANSACTION")
+
+    with join_or_begin_transaction(conn):
+        conn.execute(f"INSERT INTO {table.fully_qualified_name} VALUES (1, 'alice', 10)")
+
+    assert _connection_in_transaction(conn) is True
+    conn.execute("COMMIT")
+    assert _ids(table) == [1]
+
+
+def test_join_or_begin_failure_in_joined_transaction_leaves_it_open(catalog: Catalog, table: Table) -> None:
+    """A failure is re-raised; the caller's transaction is neither rolled back nor committed."""
+    table.append(_make_df([1], ["alice"], [10]))
+    conn = catalog.connection
+    txn = catalog.begin_transaction()
+
+    with pytest.raises(duckdb.ConstraintException) as excinfo:
+        with join_or_begin_transaction(conn):
+            conn.execute(f"INSERT INTO {table.fully_qualified_name} VALUES (NULL, 'bob', 20)")
+
+    assert any("must be rolled back" in note for note in excinfo.value.__notes__)
+    # DuckDB has aborted the caller's transaction; it stays open until the caller ends it.
+    assert _connection_in_transaction(conn) is True
+    assert txn.is_active is True
+    with pytest.raises(duckdb.TransactionException, match="aborted"):
+        conn.execute("SELECT 1")
+    txn.rollback()
+    assert _ids(table) == [1]
 
 
 def test_transaction_append_and_delete_same_table(catalog: Catalog, table: Table) -> None:

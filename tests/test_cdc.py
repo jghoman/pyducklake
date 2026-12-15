@@ -404,6 +404,323 @@ def test_changeset_updates_empty(table: Table) -> None:
     assert pairs == []
 
 
+@pytest.fixture(params=["inlined", "parquet"])
+def storage_table(request: pytest.FixtureRequest, catalog: Catalog) -> Table:
+    """The CDC table, with rows either inlined in the catalog or written to Parquet files."""
+    if request.param == "parquet":
+        catalog.set_option("data_inlining_row_limit", "0")
+    schema = Schema(
+        NestedField(field_id=1, name="id", field_type=IntegerType(), required=True),
+        NestedField(field_id=2, name="name", field_type=StringType()),
+    )
+    return catalog.create_table("cdc_storage_tbl", schema)
+
+
+def _names(pairs: list[tuple[dict[str, object], dict[str, object]]]) -> list[tuple[object, object]]:
+    return [(old["name"], new["name"]) for old, new in pairs]
+
+
+def test_changeset_updates_same_row_across_snapshots(storage_table: Table) -> None:
+    """Each update of a repeatedly updated row pairs its own pre- and post-image (issue #121)."""
+    storage_table.append(_make_arrow_table([1, 2], ["v0", "b"]))
+    start = storage_table.current_snapshot()
+    assert start is not None
+    for k in range(1, 4):
+        storage_table.upsert(_make_arrow_table([1], [f"v{k}"]), join_cols=["id"])
+
+    pairs = storage_table.table_changes(start.snapshot_id + 1).updates()
+
+    assert _names(pairs) == [("v0", "v1"), ("v1", "v2"), ("v2", "v3")]
+    snapshot_ids = [new["snapshot_id"] for _, new in pairs]
+    assert snapshot_ids == sorted(snapshot_ids)
+    assert len(set(snapshot_ids)) == 3
+    for old, new in pairs:
+        assert (old["snapshot_id"], old["rowid"]) == (new["snapshot_id"], new["rowid"])
+        assert old["change_type"] == "update_preimage"
+        assert new["change_type"] == "update_postimage"
+
+
+def test_changeset_updates_ordered_by_snapshot_then_rowid(storage_table: Table) -> None:
+    storage_table.append(_make_arrow_table([1, 2, 3], ["a0", "b0", "c0"]))
+    start = storage_table.current_snapshot()
+    assert start is not None
+    storage_table.upsert(_make_arrow_table([3, 1, 2], ["c1", "a1", "b1"]), join_cols=["id"])
+    storage_table.upsert(_make_arrow_table([2, 1], ["b2", "a2"]), join_cols=["id"])
+
+    pairs = storage_table.table_changes(start.snapshot_id + 1).updates()
+
+    keys = [(new["snapshot_id"], new["rowid"]) for _, new in pairs]
+    assert keys == sorted(keys)
+    assert _names(pairs) == [("a0", "a1"), ("b0", "b1"), ("c0", "c1"), ("a1", "a2"), ("b1", "b2")]
+
+
+def test_changeset_updates_same_row_twice_in_one_transaction(storage_table: Table, catalog: Catalog) -> None:
+    """DuckLake collapses repeated updates within one snapshot into a single pre/post pair."""
+    storage_table.append(_make_arrow_table([1, 2], ["a0", "b0"]))
+    start = storage_table.current_snapshot()
+    assert start is not None
+    conn = catalog.connection
+    conn.execute("BEGIN")
+    conn.execute("UPDATE test_cat.main.cdc_storage_tbl SET name = 'a1' WHERE id = 1")
+    conn.execute("UPDATE test_cat.main.cdc_storage_tbl SET name = 'a2' WHERE id = 1")
+    conn.execute("COMMIT")
+
+    pairs = storage_table.table_changes(start.snapshot_id + 1).updates()
+
+    assert _names(pairs) == [("a0", "a2")]
+
+
+def test_changeset_updates_insert_update_delete_in_range(storage_table: Table) -> None:
+    start = storage_table.current_snapshot()
+    assert start is not None
+    storage_table.append(_make_arrow_table([1, 2], ["a0", "b0"]))
+    storage_table.upsert(_make_arrow_table([1], ["a1"]), join_cols=["id"])
+    storage_table.upsert(_make_arrow_table([1], ["a2"]), join_cols=["id"])
+    storage_table.delete("id = 1")
+
+    result = storage_table.table_changes(start.snapshot_id + 1)
+
+    assert _names(result.updates()) == [("a0", "a1"), ("a1", "a2")]
+    assert result.deletes().column("name").to_pylist() == ["a2"]
+
+
+def test_changeset_updates_readme_status_filter_drops_split_pairs(storage_table: Table) -> None:
+    """The README example: a filter on a column the update changes keeps one image of each pair."""
+    storage_table.append(_make_arrow_table([1, 2], ["active", "inactive"]))
+    start = storage_table.current_snapshot()
+    assert start is not None
+    storage_table.upsert(_make_arrow_table([1, 2], ["inactive", "active"]), join_cols=["id"])
+
+    result = storage_table.table_changes(start.snapshot_id + 1, filter_expr="name = 'active'")
+
+    assert result.summary() == {"update_preimage": 1, "update_postimage": 1}
+    assert result.updates() == []
+    assert result.update_preimages().column("id").to_pylist() == [1]
+    assert result.update_postimages().column("id").to_pylist() == [2]
+
+
+def test_changeset_updates_partial_filter_returns_only_complete_pairs(storage_table: Table) -> None:
+    storage_table.append(_make_arrow_table([1], ["v0"]))
+    start = storage_table.current_snapshot()
+    assert start is not None
+    for k in range(1, 4):
+        storage_table.upsert(_make_arrow_table([1], [f"v{k}"]), join_cols=["id"])
+
+    # Drops the pre-image of v0 -> v1; the later two updates keep both images.
+    result = storage_table.table_changes(start.snapshot_id + 1, filter_expr="name <> 'v0'")
+
+    assert _names(result.updates()) == [("v1", "v2"), ("v2", "v3")]
+
+
+def test_changeset_updates_filter_on_unchanged_key_keeps_all_pairs(storage_table: Table) -> None:
+    storage_table.append(_make_arrow_table([1, 2], ["a0", "b0"]))
+    start = storage_table.current_snapshot()
+    assert start is not None
+    storage_table.upsert(_make_arrow_table([1, 2], ["a1", "b1"]), join_cols=["id"])
+    storage_table.upsert(_make_arrow_table([1], ["a2"]), join_cols=["id"])
+
+    result = storage_table.table_changes(start.snapshot_id + 1, filter_expr="id = 1")
+
+    assert _names(result.updates()) == [("a0", "a1"), ("a1", "a2")]
+
+
+def _changeset(rows: list[dict[str, object]]) -> ChangeSet:
+    return ChangeSet(
+        pa.Table.from_pylist(
+            rows,
+            schema=pa.schema(
+                [
+                    ("snapshot_id", pa.int64()),
+                    ("rowid", pa.int64()),
+                    ("change_type", pa.string()),
+                    ("name", pa.string()),
+                ]
+            ),
+        )
+    )
+
+
+def test_changeset_updates_drops_unpaired_images() -> None:
+    changeset = _changeset(
+        [
+            {"snapshot_id": 3, "rowid": 0, "change_type": "update_preimage", "name": "a"},
+            {"snapshot_id": 3, "rowid": 0, "change_type": "update_postimage", "name": "b"},
+            {"snapshot_id": 4, "rowid": 0, "change_type": "update_preimage", "name": "b"},
+            {"snapshot_id": 4, "rowid": 1, "change_type": "update_postimage", "name": "z"},
+        ]
+    )
+    assert _names(changeset.updates()) == [("a", "b")]
+
+
+def test_changeset_updates_ambiguous_images_raise() -> None:
+    """Two pre/post pairs for one row in one snapshot cannot be paired reliably."""
+    changeset = _changeset(
+        [
+            {"snapshot_id": 5, "rowid": 1, "change_type": "update_preimage", "name": "b1"},
+            {"snapshot_id": 5, "rowid": 1, "change_type": "update_preimage", "name": "b2"},
+            {"snapshot_id": 5, "rowid": 1, "change_type": "update_postimage", "name": "b2"},
+            {"snapshot_id": 5, "rowid": 1, "change_type": "update_postimage", "name": "b2"},
+        ]
+    )
+    with pytest.raises(ValueError) as excinfo:
+        changeset.updates()
+    message = str(excinfo.value)
+    assert "more than one update image for one row in one snapshot" in message
+    assert "snapshot_id=5, rowid=1" in message
+    assert "update_preimages()" not in message
+
+
+def test_changeset_updates_ambiguous_with_single_postimage_raises() -> None:
+    changeset = _changeset(
+        [
+            {"snapshot_id": 5, "rowid": 1, "change_type": "update_preimage", "name": "b0"},
+            {"snapshot_id": 5, "rowid": 1, "change_type": "update_preimage", "name": "b1"},
+            {"snapshot_id": 5, "rowid": 1, "change_type": "update_postimage", "name": "b1"},
+        ]
+    )
+    with pytest.raises(ValueError, match="more than one update image"):
+        changeset.updates()
+
+
+@pytest.mark.parametrize("maintenance", ["flush_inlined_data", "checkpoint"])
+def test_changeset_updates_after_inlined_flush_raises(catalog: Catalog, maintenance: str) -> None:
+    """Pins upstream behaviour: flushing inlined data duplicates the images of an earlier update.
+
+    Two updates of an inlined row, then a flush: a range that ends before the
+    flush reports two pre- and two post-images in the first update's snapshot
+    and the second update as an insert. If DuckLake stops doing that, the pairs
+    must be exact.
+    """
+    table = catalog.create_table(
+        "cdc_flush_tbl",
+        Schema(
+            NestedField(field_id=1, name="id", field_type=IntegerType(), required=True),
+            NestedField(field_id=2, name="name", field_type=StringType()),
+        ),
+    )
+    table.append(_make_arrow_table([0, 1], ["a0", "b0"]))
+    start = table.current_snapshot()
+    assert start is not None
+    table.upsert(_make_arrow_table([1], ["b1"]), join_cols=["id"])
+    first_update = table.current_snapshot()
+    assert first_update is not None
+    table.upsert(_make_arrow_table([1], ["b2"]), join_cols=["id"])
+    end = table.current_snapshot()
+    assert end is not None
+    if maintenance == "checkpoint":
+        table.maintenance().checkpoint()
+    else:
+        catalog.connection.execute("CALL ducklake_flush_inlined_data('test_cat')")
+
+    result = table.table_changes(start.snapshot_id + 1, end.snapshot_id)
+    try:
+        pairs = result.updates()
+    except ValueError as exc:
+        message = str(exc)
+        assert f"snapshot_id={first_update.snapshot_id}, rowid=" in message
+        assert "flushed" in message
+        assert "Narrow the range" in message
+        assert "to_arrow()" in message
+    else:
+        assert _names(pairs) == [("b0", "b1"), ("b1", "b2")]
+
+
+@pytest.mark.parametrize("missing", ["snapshot_id", "rowid"])
+def test_changeset_updates_without_metadata_columns_raises(missing: str) -> None:
+    changeset = _changeset(
+        [
+            {"snapshot_id": 3, "rowid": 0, "change_type": "update_preimage", "name": "a"},
+            {"snapshot_id": 3, "rowid": 0, "change_type": "update_postimage", "name": "b"},
+        ]
+    )
+    stripped = ChangeSet(changeset.to_arrow().drop_columns([missing]))
+    with pytest.raises(ValueError, match=f"requires the '{missing}' column"):
+        stripped.updates()
+
+
+def test_changeset_updates_row_updated_across_compaction_raises(catalog: Catalog) -> None:
+    """Pins upstream behaviour: merge_adjacent_files followed by another update duplicates images.
+
+    DuckLake reports the post-compaction update as a second pre/post image in
+    the earlier update's snapshot plus an insert. updates() raises on the
+    duplicates; tolerating exact pairs only covers DuckLake fixing this.
+    """
+    catalog.set_option("data_inlining_row_limit", "0")
+    table = catalog.create_table(
+        "cdc_compact_tbl",
+        Schema(
+            NestedField(field_id=1, name="id", field_type=IntegerType(), required=True),
+            NestedField(field_id=2, name="name", field_type=StringType()),
+        ),
+    )
+    table.append(_make_arrow_table([0, 1, 2], ["a", "b0", "c"]))
+    table.append(_make_arrow_table([3, 4], ["d", "e"]))
+    start = table.current_snapshot()
+    assert start is not None
+    table.upsert(_make_arrow_table([1], ["b1"]), join_cols=["id"])
+    table.upsert(_make_arrow_table([1], ["b2"]), join_cols=["id"])
+    table.maintenance().compact()
+    table.upsert(_make_arrow_table([1], ["b3"]), join_cols=["id"])
+
+    result = table.table_changes(start.snapshot_id + 1)
+    try:
+        pairs = result.updates()
+    except ValueError as exc:
+        assert "more than one update image for one row in one snapshot" in str(exc)
+    else:
+        assert _names(pairs) == [("b0", "b1"), ("b1", "b2"), ("b2", "b3")]
+
+
+def test_changeset_updates_after_compaction_misreported_upstream(catalog: Catalog) -> None:
+    """Pins upstream behaviour: a documented updates() limitation, not a guarantee.
+
+    After merge_adjacent_files, DuckLake reports the pre-compaction upsert of
+    id 2 as a delete plus a pair whose two images are identical, the upsert's
+    insert of id 3 as such a pair too, and the post-compaction updates of both
+    as inserts. Each key holds one pre- and one post-image, so updates() cannot
+    detect it. Accepts the correct history too, so a DuckLake fix does not fail it.
+    """
+    catalog.set_option("data_inlining_row_limit", "0")
+    table = catalog.create_table(
+        "cdc_compact_misreport_tbl",
+        Schema(
+            NestedField(field_id=1, name="id", field_type=IntegerType(), required=True),
+            NestedField(field_id=2, name="name", field_type=StringType()),
+        ),
+    )
+    start = table.current_snapshot()
+    assert start is not None
+    table.append(_make_arrow_table([0, 1, 2], ["a0", "b0", "c0"]))
+    table.append(_make_arrow_table([5], ["f0"]))
+    table.upsert(_make_arrow_table([2, 3], ["c1", "d0"]), join_cols=["id"])
+    table.maintenance().compact()
+    table.upsert(_make_arrow_table([2, 3], ["c2", "d1"]), join_cols=["id"])
+
+    pairs = table.table_changes(start.snapshot_id + 1).updates()
+
+    upstream_misreport = [("c1", "c1"), ("d0", "d0")]
+    correct = [("c0", "c1"), ("c1", "c2"), ("d0", "d1")]
+    assert _names(pairs) in (upstream_misreport, correct)
+
+
+def test_changeset_updates_on_insertions_raises(table: Table) -> None:
+    table.append(_make_arrow_table([1], ["alice"]))
+    with pytest.raises(ValueError, match="no change_type column"):
+        table.table_insertions(0).updates()
+
+
+def test_changeset_updates_with_column_projection(storage_table: Table) -> None:
+    storage_table.append(_make_arrow_table([1], ["v0"]))
+    start = storage_table.current_snapshot()
+    assert start is not None
+    storage_table.upsert(_make_arrow_table([1], ["v1"]), join_cols=["id"])
+    storage_table.upsert(_make_arrow_table([1], ["v2"]), join_cols=["id"])
+
+    pairs = storage_table.table_changes(start.snapshot_id + 1, columns=["name"]).updates()
+
+    assert _names(pairs) == [("v0", "v1"), ("v1", "v2")]
+
+
 def test_changeset_has_updates_true(table: Table) -> None:
     table.append(_make_arrow_table([1], ["alice"]))
     snap_after_insert = table.current_snapshot()
@@ -580,23 +897,6 @@ def test_cdc_on_empty_table(table: Table) -> None:
     start = snap.snapshot_id if snap else 0
     result = table.table_changes(start)
     assert result.num_rows == 0
-
-
-def test_changeset_updates_orphan_postimages(table: Table) -> None:
-    """Postimage with no matching preimage is excluded from updates() pairs."""
-    table.append(_make_arrow_table([1, 2], ["alice", "bob"]))
-    snap_after_insert = table.current_snapshot()
-    assert snap_after_insert is not None
-
-    table.upsert(_make_arrow_table([1], ["alice_v2"]), join_cols=["id"])
-    snap_after = table.current_snapshot()
-    assert snap_after is not None
-
-    result = table.table_changes(snap_after_insert.snapshot_id, snap_after.snapshot_id)
-    pairs = result.updates()
-    # Every pair must have matching rowids; no orphan postimages
-    for pre, post in pairs:
-        assert pre["rowid"] == post["rowid"]
 
 
 def test_cdc_single_row_lifecycle(table: Table) -> None:

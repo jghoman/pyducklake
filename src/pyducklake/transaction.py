@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -64,10 +64,11 @@ def join_or_begin_transaction(conn: duckdb.DuckDBPyConnection) -> Iterator[None]
 
     Otherwise the body runs in a new transaction that is committed when the
     body completes and rolled back when it raises; the body's exception is
-    re-raised.  A failed ``COMMIT`` raises from here.  After either failure,
-    if a transaction is still open on ``conn``, one more ``ROLLBACK`` is
-    tried, so later statements do not silently join a stale transaction; if
-    that fails too, a note on the exception says so.
+    re-raised.  A failed ``BEGIN`` or ``COMMIT`` raises from here.  After any
+    of these failures, if a transaction may still be open on ``conn``, one more
+    ``ROLLBACK`` is tried, so later statements do not silently join a stale
+    transaction.  Cleanup never replaces the original error; see
+    :func:`_close_stale_transaction`.
     """
     if _connection_in_transaction(conn):
         try:
@@ -76,15 +77,15 @@ def join_or_begin_transaction(conn: duckdb.DuckDBPyConnection) -> Iterator[None]
             exc.add_note("The enclosing transaction must be rolled back, not committed.")
             raise
         return
-    conn.execute("BEGIN TRANSACTION")
+    try:
+        conn.execute("BEGIN TRANSACTION")
+    except BaseException as exc:
+        _close_stale_transaction(conn, exc)
+        raise
     try:
         yield
     except BaseException as exc:
-        try:
-            conn.execute("ROLLBACK")
-        except duckdb.Error as rollback_exc:
-            exc.add_note(f"ROLLBACK after this error also failed: {rollback_exc}")
-            _close_stale_transaction(conn, exc)
+        _close_stale_transaction(conn, exc, rollback_first=True)
         raise
     try:
         conn.execute("COMMIT")
@@ -93,23 +94,49 @@ def join_or_begin_transaction(conn: duckdb.DuckDBPyConnection) -> Iterator[None]
         raise
 
 
-def _close_stale_transaction(conn: duckdb.DuckDBPyConnection, exc: BaseException) -> None:
-    """Roll back a transaction left open on ``conn`` by a failed COMMIT or ROLLBACK.
+_FAILED = object()
 
-    Failures are recorded as notes on ``exc``, the error being propagated.
+
+def _close_stale_transaction(
+    conn: duckdb.DuckDBPyConnection, exc: BaseException, *, rollback_first: bool = False
+) -> None:
+    """Roll back a transaction left open on ``conn`` by the failure ``exc``.
+
+    With ``rollback_first`` a ``ROLLBACK`` is issued straight away; the state
+    is checked only if it fails.  A state check that fails counts as "open".
+
+    Cleanup failures are recorded as notes on ``exc``, the error being
+    propagated, and never replace it -- except that an interrupt (a
+    non-``Exception``, e.g. a second Ctrl-C) during cleanup of an ordinary
+    ``Exception`` is raised once cleanup has finished, with ``exc`` as its
+    context, so that a handler catching ``Exception`` cannot swallow it.
     """
-    try:
-        if not _connection_in_transaction(conn):
-            return
-        conn.execute("ROLLBACK")
-    except duckdb.Error as retry_exc:
-        exc.add_note(f"Retrying ROLLBACK failed: {retry_exc}")
-    try:
-        still_open = _connection_in_transaction(conn)
-    except duckdb.Error:
-        still_open = True
-    if still_open:
-        exc.add_note("The connection still has an open transaction; roll it back before using the catalog again.")
+    interrupts: list[BaseException] = []
+
+    def attempt(failure: str, step: Callable[[], object]) -> object:
+        try:
+            return step()
+        except BaseException as cleanup_exc:
+            exc.add_note(f"{failure}: {cleanup_exc!r}")
+            if isinstance(exc, Exception) and not isinstance(cleanup_exc, Exception):
+                interrupts.append(cleanup_exc)
+            return _FAILED
+
+    def rollback() -> object:
+        return conn.execute("ROLLBACK")
+
+    def may_be_open() -> bool:
+        return attempt("Checking the transaction state failed", lambda: _connection_in_transaction(conn)) is not False
+
+    if not (rollback_first and attempt("ROLLBACK after this error also failed", rollback) is not _FAILED):
+        if may_be_open():
+            attempt("Retrying ROLLBACK failed", rollback)
+            if may_be_open():
+                exc.add_note(
+                    "The connection still has an open transaction; roll it back before using the catalog again."
+                )
+    if interrupts:
+        raise interrupts[0]
 
 
 class Transaction:

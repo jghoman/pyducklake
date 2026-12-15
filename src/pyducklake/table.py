@@ -70,12 +70,21 @@ _ColumnMap = dict[int, tuple[str, str, int | None]]
 
 def _rollback_snapshot_id(value: object) -> int:
     """Return ``value`` as an int for SQL interpolation; reject bool and non-integers."""
-    if isinstance(value, bool) or not isinstance(value, SupportsIndex):
+    if isinstance(value, bool) or _is_numpy_bool(value) or not isinstance(value, SupportsIndex):
         raise TypeError(f"snapshot_id must be an integer, not {type(value).__name__}")
     try:
         return int(operator.index(value))
-    except TypeError:  # e.g. numpy.bool_, whose __index__ raises
+    except TypeError:  # an __index__ that raises
         raise TypeError(f"snapshot_id must be an integer, not {type(value).__name__}") from None
+
+
+def _is_numpy_bool(value: object) -> bool:
+    """Whether ``value`` is a numpy bool scalar, detected without importing numpy.
+
+    Before numpy 2.3 its ``__index__`` converts to 0/1 (with a DeprecationWarning) instead of raising.
+    The class is ``numpy.bool`` on numpy 2 and ``numpy.bool_`` on numpy 1.
+    """
+    return any(cls.__module__ == "numpy" and cls.__name__ in ("bool", "bool_") for cls in type(value).__mro__)
 
 
 class Table:
@@ -356,22 +365,35 @@ class Table:
             cols: _ColumnMap = {int(r[0]): (str(r[1]), str(r[2]), None if r[3] is None else int(r[3])) for r in rows}
             return cols, [int(r[0]) for r in rows if r[3] is None]
 
-        def subtree(cols: _ColumnMap, column_id: int) -> set[tuple[int, str, str, int | None]]:
-            children = [cid for cid, (_, _, parent) in cols.items() if parent == column_id]
-            found = {(cid, *cols[cid]) for cid in children}
-            for cid in children:
-                found |= subtree(cols, cid)
+        def children_of(cols: _ColumnMap) -> dict[int, list[int]]:
+            index: dict[int, list[int]] = {}
+            for cid, (_, _, parent) in cols.items():
+                if parent is not None:
+                    index.setdefault(parent, []).append(cid)
+            return index
+
+        def subtree(
+            cols: _ColumnMap, children: dict[int, list[int]], column_id: int
+        ) -> set[tuple[int, str, str, int | None]]:
+            found: set[tuple[int, str, str, int | None]] = set()
+            pending = list(children.get(column_id, ()))
+            while pending:
+                cid = pending.pop()
+                found.add((cid, *cols[cid]))
+                pending.extend(children.get(cid, ()))
             return found
 
         now, now_top = columns(at_target=False)
         then, _ = columns(at_target=True)
+        now_children_of, then_children_of = children_of(now), children_of(then)
         current_names: list[str] = []
         target_names: list[str] = []
         for cid in now_top:
             if cid not in then:
                 continue
             name, column_type, _ = now[cid]
-            now_children, then_children = subtree(now, cid), subtree(then, cid)
+            now_children = subtree(now, now_children_of, cid)
+            then_children = subtree(then, then_children_of, cid)
             if (now_children or then_children) and (now_children != then_children or column_type != then[cid][1]):
                 raise ValueError(
                     f"Cannot roll back {self.namespace}.{self.name} to snapshot {snapshot_id}: "

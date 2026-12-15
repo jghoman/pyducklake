@@ -592,6 +592,44 @@ def test_rollback_refuses_changed_nested_column(catalog: Catalog) -> None:
     assert len(table.snapshots()) == before_snapshots
 
 
+def _deep_struct_table(catalog: Catalog) -> tuple[Table, int]:
+    catalog.create_namespace("ns")
+    catalog.connection.execute(
+        'CREATE TABLE "test_cat"."ns"."d" (id INTEGER, s STRUCT(a STRUCT(x INTEGER, y INTEGER), l INTEGER[]))'
+    )
+    table = catalog.load_table(("ns", "d"))
+    catalog.connection.execute(
+        f"INSERT INTO {table.fully_qualified_name} VALUES (1, {{'a': {{'x': 1, 'y': 2}}, 'l': [3]}})"
+    )
+    target = _head(table)
+    catalog.connection.execute(
+        f"INSERT INTO {table.fully_qualified_name} VALUES (2, {{'a': {{'x': 4, 'y': 5}}, 'l': []}})"
+    )
+    return table, target
+
+
+def test_rollback_unchanged_deeply_nested_column(catalog: Catalog) -> None:
+    table, target = _deep_struct_table(catalog)
+
+    table.rollback_to_snapshot(target)
+
+    assert _rows(table) == [(1, {"a": {"x": 1, "y": 2}, "l": [3]})]
+
+
+def test_rollback_refuses_changed_grandchild_field(catalog: Catalog) -> None:
+    """A rename two levels below a top-level column is a change to that column."""
+    table, target = _deep_struct_table(catalog)
+    catalog.connection.execute(f"ALTER TABLE {table.fully_qualified_name} RENAME COLUMN s.a.x TO xx")
+    before_rows = _rows(table)
+    before_snapshots = len(table.snapshots())
+
+    with pytest.raises(ValueError, match="nested column 's'"):
+        table.rollback_to_snapshot(target)
+
+    assert _rows(table) == before_rows
+    assert len(table.snapshots()) == before_snapshots
+
+
 def test_rollback_partitioned_table_after_spec_change(catalog: Catalog) -> None:
     schema = Schema(
         NestedField(field_id=1, name="id", field_type=IntegerType(), required=True),
@@ -755,8 +793,27 @@ def test_rollback_rejects_snapshot_id_whose_index_refuses(table: Table) -> None:
     assert _rows(table) == [(1, "alice")]
 
 
+@pytest.mark.parametrize("type_name", ["bool", "bool_"])
+def test_rollback_rejects_numpy_bool_lookalike(table: Table, type_name: str) -> None:
+    """numpy < 2.3 bool scalars convert through ``__index__``; they are rejected by type, without numpy."""
+
+    def index(self: object) -> int:
+        return 1
+
+    lookalike = type(type_name, (), {"__module__": "numpy", "__index__": index})
+    table.append(_make_df([1], ["alice"]))
+    table.append(_make_df([2], ["bob"]))
+    before = len(table.snapshots())
+
+    with pytest.raises(TypeError, match=f"snapshot_id must be an integer, not {type_name}"):
+        table.rollback_to_snapshot(lookalike())
+
+    assert _rows(table) == [(1, "alice"), (2, "bob")]
+    assert len(table.snapshots()) == before
+
+
 def test_rollback_numpy_snapshot_ids(table: Table) -> None:
-    """numpy.bool_ is rejected (its __index__ raises); numpy integers are accepted."""
+    """numpy.bool_ is rejected; numpy integers are accepted."""
     np = pytest.importorskip("numpy")
     table.append(_make_df([1], ["alice"]))
     target = _head(table)

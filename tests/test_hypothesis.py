@@ -625,6 +625,61 @@ class TestTimeTravel:
 
 
 # ---------------------------------------------------------------------------
+# Property: rollback restores a snapshot's contents in one snapshot (#122)
+# ---------------------------------------------------------------------------
+
+
+class TestRollback:
+    @given(data=st.data())
+    @settings(max_examples=25, deadline=None)
+    def test_rollback_restores_snapshot_and_back(self, data: st.DataObject) -> None:
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+
+        def head() -> int:
+            snap = table.current_snapshot()
+            assert snap is not None
+            return snap.snapshot_id
+
+        # Every write below changes the table, so each history entry is a distinct table state.
+        history: list[tuple[int, list[tuple[Any, ...]]]] = [(head(), [])]
+        for op in data.draw(st.lists(st.sampled_from(["append", "delete", "overwrite"]), min_size=1, max_size=5)):
+            current = history[-1][1]
+            if op == "delete" and current:
+                victim = data.draw(st.sampled_from(current))
+                table.delete(EqualTo("id", victim[0]))
+            else:
+                df = _with_null_values(
+                    data, data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=1, max_rows=10))
+                )
+                if data.draw(st.booleans()):
+                    df = pa.concat_tables([df, df])  # duplicate rows
+                if op == "overwrite":
+                    table.overwrite(df)
+                else:
+                    table.append(df)
+            history.append((head(), _arrow_rows(table.scan().to_arrow())))
+
+        original_head, original_rows = history[-1]
+        index = data.draw(st.integers(min_value=0, max_value=len(history) - 1))
+        target, target_rows = history[index]
+        # Only this table is written, so the last history entry is the catalog's current snapshot:
+        # rolling back to it is a no-op.  Otherwise one snapshot, unless the table is empty both
+        # then and now (DuckLake commits nothing for a DELETE and INSERT of no rows).
+        changed = index != len(history) - 1 and bool(target_rows or original_rows)
+
+        snapshots_before = len(table.snapshots())
+        table.rollback_to_snapshot(target)
+        assert _arrow_rows(table.scan().to_arrow()) == target_rows
+        assert len(table.snapshots()) == snapshots_before + int(changed)
+
+        table.rollback_to_snapshot(original_head)
+        assert _arrow_rows(table.scan().to_arrow()) == original_rows
+        assert len(table.snapshots()) == snapshots_before + 2 * int(changed)
+        assert not _connection_in_transaction(cat.connection)
+
+
+# ---------------------------------------------------------------------------
 # Property: checkpoint preserves current table contents
 # ---------------------------------------------------------------------------
 

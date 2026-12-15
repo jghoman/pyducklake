@@ -89,6 +89,23 @@ class UpsertResult:
     rows_inserted: int
 
 
+# Map-then-transaction attempts before rollback_to_snapshot gives up on a busy catalog.
+_ROLLBACK_ATTEMPTS = 3
+
+# DuckLake column_id -> (column name, column type, parent column_id)
+_ColumnMap = dict[int, tuple[str, str, int | None]]
+
+
+def _rollback_snapshot_id(value: object) -> int:
+    """Return ``value`` as an int for SQL interpolation; reject bool and non-integers."""
+    if isinstance(value, bool) or _is_numpy_bool(value) or not isinstance(value, SupportsIndex):
+        raise TypeError(f"snapshot_id must be an integer, not {type(value).__name__}")
+    try:
+        return int(operator.index(value))
+    except TypeError:  # an __index__ that raises
+        raise TypeError(f"snapshot_id must be an integer, not {type(value).__name__}") from None
+
+
 @dataclass(frozen=True)
 class _CdcSnapshotBounds:
     start: int
@@ -210,30 +227,226 @@ class Table:
     # -- Rollback --------------------------------------------------------------
 
     def rollback_to_snapshot(self, snapshot_id: int) -> None:
-        """Roll back the table to a previous snapshot.
+        """Roll back the table's data to its state at ``snapshot_id``.
 
-        This creates a new snapshot that matches the state at the given snapshot_id.
-        Data written after that snapshot becomes inaccessible (but files aren't
-        deleted until maintenance operations run).
+        Deletes every row and re-inserts the rows the table held at the
+        snapshot, read by time travel.  Data written after that snapshot
+        stays reachable by time travel until the snapshots are expired.
+
+        Atomic: the DELETE and INSERT run in one transaction of their own and
+        commit as one new snapshot; if either fails, the table is left as it
+        was and the error is re-raised.  No snapshot is created when
+        ``snapshot_id`` is the catalog's current snapshot (nothing is done),
+        or when the table is empty both now and at the snapshot.  Otherwise
+        the table is always rewritten, even if it has not changed since
+        ``snapshot_id``: rolling back to an older snapshot adds a snapshot
+        each time, including twice in a row to the same target.
+
+        Cannot be used inside a transaction (a :class:`Transaction` or a raw
+        ``BEGIN``): DuckLake time travel inside a transaction sees that
+        transaction's own uncommitted writes, so the snapshot cannot be read
+        reliably.  It raises :class:`DucklakeError` and leaves the open
+        transaction untouched; commit or roll it back first.
+
+        Only data is rolled back; the current schema, partitioning and sort
+        order are kept.  Columns are matched by DuckLake column id, not by
+        name or position:
+
+        - a column renamed since keeps its values under the new name;
+        - a column whose type was widened since gets its values cast;
+        - a column added since (even one reusing a dropped column's name) is
+          NULL, or its default, in the restored rows;
+        - values of a column dropped since are not restored;
+        - a nested column (struct, list, map) whose type or fields changed
+          since is refused with ``ValueError``, because DuckDB casts structs
+          by field name and would silently NULL a renamed field.
+
+        The new partition spec and sort order apply to the restored rows.
+        A table renamed since the snapshot cannot be rolled back: it is
+        looked up by its current name at the snapshot, and ``ValueError`` is
+        raised.  Every check runs before anything is deleted.  The rows at
+        the snapshot are first copied into a connection-local temporary table
+        (held in memory, spilling to DuckDB's ``temp_directory``), dropped
+        afterwards.
 
         Args:
             snapshot_id: The snapshot ID to roll back to.
 
         Raises:
-            ValueError: If snapshot_id doesn't exist.
+            TypeError: If ``snapshot_id`` is not an integer (``bool`` is
+                rejected).
+            ValueError: If the snapshot doesn't exist (or was expired), if
+                the table did not exist at that snapshot under its current
+                name (including a since-dropped table of the same name, or
+                this table under an earlier name), or if the schema change
+                since then cannot be mapped.
+            DucklakeError: If a transaction is open on the catalog's
+                connection, or if another commit lands between reading the
+                column map and the start of the rollback's transaction on
+                each of three attempts (nothing is changed).
         """
-        known_ids = {s.snapshot_id for s in self.snapshots()}
-        if snapshot_id not in known_ids:
-            raise ValueError(f"Snapshot {snapshot_id} does not exist")
+        import uuid
+        from contextlib import suppress
+
+        from pyducklake.catalog import quote_identifier
+        from pyducklake.exceptions import DucklakeError
+        from pyducklake.transaction import _connection_in_transaction  # pyright: ignore[reportPrivateUsage]
+
+        snapshot_id = _rollback_snapshot_id(snapshot_id)
+        conn = self._catalog.connection
+        if _connection_in_transaction(conn):
+            raise DucklakeError(
+                "rollback_to_snapshot cannot run inside a transaction: a time-travel read inside a "
+                "transaction sees that transaction's own uncommitted changes, so the target snapshot "
+                "cannot be read reliably.  Commit or roll back the open transaction first."
+            )
 
         fqn = self.fully_qualified_name
-        conn = self._catalog.connection
-        conn.execute(
-            f"CREATE OR REPLACE TEMP TABLE _pyducklake_rollback AS SELECT * FROM {fqn} AT (VERSION => {snapshot_id})"
+        at_target = f"{fqn} AT (VERSION => {snapshot_id})"
+        copy = "temp.main." + quote_identifier(f"_pyducklake_rollback_{uuid.uuid4().hex}")
+        for _ in range(_ROLLBACK_ATTEMPTS):
+            # The map is read from the metadata tables before BEGIN: on a SQLite
+            # backend, reading them inside the transaction locks out its COMMIT.
+            map_head, current_names, target_names = self._rollback_column_map(snapshot_id)
+            with join_or_begin_transaction(conn):
+                # The first catalog read pins the transaction's snapshot.  If it
+                # is still the one the map was read at, the map is valid for
+                # every statement below; otherwise rebuild it and try again.
+                if self._pinned_head_snapshot_id() != map_head:
+                    continue
+                if snapshot_id == map_head:
+                    return
+                into = ", ".join(quote_identifier(name) for name in current_names)
+                select = ", ".join(quote_identifier(name) for name in target_names)
+                # Bind the INSERT before anything is deleted (binder errors do
+                # not abort a transaction).
+                conn.execute(f"EXPLAIN INSERT INTO {fqn} ({into}) SELECT {select} FROM {at_target}")
+                # The copy is taken before the DELETE: a time-travel read later
+                # in the same transaction would see the DELETE.
+                conn.execute(f"CREATE TEMP TABLE {copy} AS SELECT {select} FROM {at_target}")
+                try:
+                    conn.execute(f"DELETE FROM {fqn}")
+                    conn.execute(f"INSERT INTO {fqn} ({into}) SELECT {select} FROM {copy}")
+                except BaseException:
+                    # An aborted transaction rejects the DROP; its ROLLBACK drops the copy.
+                    with suppress(duckdb.Error):
+                        conn.execute(f"DROP TABLE IF EXISTS {copy}")
+                    raise
+                conn.execute(f"DROP TABLE {copy}")
+                return
+        raise DucklakeError(
+            f"Could not roll back {self.namespace}.{self.name}: the catalog changed concurrently "
+            f"on each of {_ROLLBACK_ATTEMPTS} attempts; nothing was changed"
         )
-        conn.execute(f"DELETE FROM {fqn}")
-        conn.execute(f"INSERT INTO {fqn} SELECT * FROM _pyducklake_rollback")
-        conn.execute("DROP TABLE _pyducklake_rollback")
+
+    def _pinned_head_snapshot_id(self) -> int:
+        """The snapshot the current DuckLake transaction reads, via DuckLake itself."""
+        from pyducklake.catalog import escape_string_literal
+
+        row = self._catalog.connection.execute(
+            f"SELECT id FROM ducklake_current_snapshot('{escape_string_literal(self._catalog.name)}')"
+        ).fetchall()
+        return int(row[0][0])
+
+    def _rollback_column_map(self, snapshot_id: int) -> tuple[int, list[str], list[str]]:
+        """Validate a rollback target and map current columns to the target's.
+
+        Returns ``(head, current_names, target_names)``: the catalog's latest
+        snapshot id, read first, and the top-level columns present both at
+        ``head`` and at ``snapshot_id``, matched by DuckLake column id, in
+        current column order.  Reads committed metadata outside any
+        transaction, one statement at a time; the caller checks that its
+        transaction reads at ``head``, which also catches a commit between
+        these statements.
+        """
+        from pyducklake.catalog import quote_identifier
+
+        meta = quote_identifier(f"__ducklake_metadata_{self._catalog.name}")
+        conn = self._catalog.connection
+        n = snapshot_id
+        head = int(conn.execute(f"SELECT max(snapshot_id) FROM {meta}.ducklake_snapshot").fetchall()[0][0])
+
+        if not conn.execute(f"SELECT 1 FROM {meta}.ducklake_snapshot WHERE snapshot_id = ?", [n]).fetchall():
+            raise ValueError(f"Snapshot {snapshot_id} does not exist (it may have been expired)")
+
+        def alive(alias: str, at_target: bool) -> str:
+            if at_target:
+                return f"{alias}.begin_snapshot <= {n} AND ({alias}.end_snapshot IS NULL OR {alias}.end_snapshot > {n})"
+            return f"{alias}.end_snapshot IS NULL"
+
+        wanted = (_fold_identifier_case(self.namespace), _fold_identifier_case(self.name))
+
+        def table_id(at_target: bool) -> int | None:
+            # lower() folds every letter ASCII folding does, so it only narrows the rows;
+            # the match itself is DuckDB's ASCII-only folding.
+            rows: list[tuple[Any, ...]] = conn.execute(
+                f"SELECT t.table_id, s.schema_name, t.table_name FROM {meta}.ducklake_table t "
+                f"JOIN {meta}.ducklake_schema s ON t.schema_id = s.schema_id "
+                f"WHERE lower(s.schema_name) = lower(?) AND lower(t.table_name) = lower(?) "
+                f"AND {alive('s', at_target)} AND {alive('t', at_target)}",
+                [self.namespace, self.name],
+            ).fetchall()
+            for row in rows:
+                if (_fold_identifier_case(str(row[1])), _fold_identifier_case(str(row[2]))) == wanted:
+                    return int(row[0])
+            return None
+
+        current_id = table_id(at_target=False)
+        if current_id is None or table_id(at_target=True) != current_id:
+            raise ValueError(f"Table {self.namespace}.{self.name} did not exist at snapshot {snapshot_id}")
+
+        def columns(at_target: bool) -> tuple[_ColumnMap, list[int]]:
+            rows: list[tuple[Any, ...]] = conn.execute(
+                f"SELECT c.column_id, c.column_name, c.column_type, c.parent_column "
+                f"FROM {meta}.ducklake_column c WHERE c.table_id = ? AND {alive('c', at_target)} "
+                f"ORDER BY c.column_order",
+                [current_id],
+            ).fetchall()
+            cols: _ColumnMap = {int(r[0]): (str(r[1]), str(r[2]), None if r[3] is None else int(r[3])) for r in rows}
+            return cols, [int(r[0]) for r in rows if r[3] is None]
+
+        def children_of(cols: _ColumnMap) -> dict[int, list[int]]:
+            index: dict[int, list[int]] = {}
+            for cid, (_, _, parent) in cols.items():
+                if parent is not None:
+                    index.setdefault(parent, []).append(cid)
+            return index
+
+        def subtree(
+            cols: _ColumnMap, children: dict[int, list[int]], column_id: int
+        ) -> set[tuple[int, str, str, int | None]]:
+            found: set[tuple[int, str, str, int | None]] = set()
+            pending = list(children.get(column_id, ()))
+            while pending:
+                cid = pending.pop()
+                found.add((cid, *cols[cid]))
+                pending.extend(children.get(cid, ()))
+            return found
+
+        now, now_top = columns(at_target=False)
+        then, _ = columns(at_target=True)
+        now_children_of, then_children_of = children_of(now), children_of(then)
+        current_names: list[str] = []
+        target_names: list[str] = []
+        for cid in now_top:
+            if cid not in then:
+                continue
+            name, column_type, _ = now[cid]
+            now_children = subtree(now, now_children_of, cid)
+            then_children = subtree(then, then_children_of, cid)
+            if (now_children or then_children) and (now_children != then_children or column_type != then[cid][1]):
+                raise ValueError(
+                    f"Cannot roll back {self.namespace}.{self.name} to snapshot {snapshot_id}: "
+                    f"nested column {name!r} changed since then"
+                )
+            current_names.append(name)
+            target_names.append(then[cid][0])
+        if not current_names:
+            raise ValueError(
+                f"Cannot roll back {self.namespace}.{self.name} to snapshot {snapshot_id}: "
+                "none of its columns at that snapshot exists now"
+            )
+        return head, current_names, target_names
 
     def rollback_to_timestamp(self, timestamp: datetime) -> None:
         """Roll back the table to the state at a given timestamp.

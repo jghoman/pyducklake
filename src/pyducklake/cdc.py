@@ -14,6 +14,13 @@ import pyarrow.compute as pc
 
 __all__ = ["ChangeSet"]
 
+# Columns that identify one update: the committing snapshot and the updated row.
+_PAIR_KEY = ("snapshot_id", "rowid")
+
+
+def _fmt_key(key: tuple[Any, Any]) -> str:
+    return f"snapshot_id={key[0]}, rowid={key[1]}"
+
 
 class ChangeSet:
     """Result of a CDC query with helpers for analyzing changes."""
@@ -85,24 +92,74 @@ class ChangeSet:
         return self._filter_by_type("update_postimage")
 
     def updates(self) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-        """Return paired (old_row, new_row) for each update.
+        """Return one ``(old_row, new_row)`` pair per complete update in the ChangeSet.
 
-        Correlates update_preimage and update_postimage rows by rowid.
-        Returns list of (preimage_dict, postimage_dict) tuples.
+        DuckLake reports an update of a row as one ``update_preimage`` and one
+        ``update_postimage`` sharing the commit's ``snapshot_id`` and the row's
+        ``rowid``; several updates of one row inside one snapshot are reported
+        as a single pair. Images are paired on ``(snapshot_id, rowid)``, so a
+        row updated in several snapshots yields one pair per snapshot, each
+        holding that update's own before and after values. Pairs are ordered by
+        ``snapshot_id``, then ``rowid``.
+
+        Only complete pairs are returned. An image whose partner is absent is
+        left out. A ``filter_expr`` on a column the update changes removes one
+        image of the pair, and so the pair; the remaining image is still in
+        :meth:`update_preimages` or :meth:`update_postimages`.
+
+        Limitation: after inlined data is flushed (``ducklake_flush_inlined_data``,
+        ``CHECKPOINT``) or files are compacted (``ducklake_merge_adjacent_files``),
+        DuckLake's change feed can misreport updates in ways that still leave one
+        pre-image and one post-image per key, which this method cannot detect:
+        a pair whose two images are identical in place of the real change, an
+        update reported as a delete plus an insert (so it is missing here), and,
+        for a range starting after the maintenance, a delete from a snapshot
+        outside the range. ``ducklake_rewrite_data_files`` also emits a pair with
+        identical images for every row it moves. Identical-image pairs are not
+        filtered out, since a real update can set a row to its current values. A
+        consumer that needs every change across maintenance operations must read
+        all change types from :meth:`to_arrow`.
+
+        Raises:
+            ValueError: If the ChangeSet lacks a ``change_type``, ``snapshot_id``
+                or ``rowid`` column, or if DuckLake reported more than one
+                pre-image or more than one post-image for one row in one
+                snapshot (seen after inlined data is flushed or files are
+                compacted), for which no correct pairing exists.
         """
-        pre = self.update_preimages()
-        post = self.update_postimages()
+        self._require_change_type()
+        for col in _PAIR_KEY:
+            if col not in self._table.column_names:
+                raise ValueError(
+                    f"updates() requires the '{col}' column to pair update images; "
+                    f"this ChangeSet has columns {self.column_names}."
+                )
 
-        pre_by_rowid: dict[Any, dict[str, Any]] = {}
-        for row in pre.to_pylist():
-            pre_by_rowid[row.get("rowid")] = row
+        images: dict[tuple[Any, Any], tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+        for side, table in enumerate((self.update_preimages(), self.update_postimages())):
+            for row in table.to_pylist():
+                key = (row["snapshot_id"], row["rowid"])
+                images.setdefault(key, ([], []))[side].append(row)
 
         pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        for row in post.to_pylist():
-            rid = row.get("rowid")
-            if rid in pre_by_rowid:
-                pairs.append((pre_by_rowid[rid], row))
+        ambiguous: list[tuple[Any, Any]] = []
+        for key in sorted(images):
+            pres, posts = images[key]
+            if len(pres) > 1 or len(posts) > 1:
+                ambiguous.append(key)
+            elif pres and posts:
+                pairs.append((pres[0], posts[0]))
 
+        if ambiguous:
+            first = ambiguous[0]
+            n_pre, n_post = (len(side) for side in images[first])
+            raise ValueError(
+                "updates() cannot pair update images: DuckLake reported more than one update image "
+                f"for one row in one snapshot (first: {_fmt_key(first)}, with {n_pre} update_preimage "
+                f"and {n_post} update_postimage; {len(ambiguous)} such row(s) in total). This is known "
+                "to happen after inlined data is flushed or files are compacted. Narrow the range to "
+                "exclude that snapshot, or read the raw changes with to_arrow()."
+            )
         return pairs
 
     def has_updates(self) -> bool:

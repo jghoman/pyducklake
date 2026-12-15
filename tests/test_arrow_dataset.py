@@ -154,6 +154,69 @@ def test_dataset_after_mutation(catalog: Catalog) -> None:
     assert ids == [1, 3]
 
 
+# -- Contract: materialized, re-scannable, pinned at call time ------------------
+#
+# to_arrow_dataset() returns a dataset over a result materialized when it is
+# called. A lazy variant (a dataset fed by a DuckDB RecordBatchReader, or one
+# that re-runs the query per scan) would break these: readers are single-pass
+# and are silently emptied by any later statement on the catalog connection.
+
+
+def test_dataset_supports_repeated_scans(table_with_data: Table) -> None:
+    dataset = table_with_data.to_arrow_dataset()
+    assert dataset.count_rows() == 3
+    assert dataset.count_rows(filter=pc.field("value") > 15) == 2
+    assert sorted(dataset.to_table().column("id").to_pylist()) == [1, 2, 3]
+    assert sum(batch.num_rows for batch in dataset.to_batches()) == 3
+    assert dataset.head(2).num_rows == 2
+    projected = dataset.scanner(columns=["name"], filter=pc.field("id") == 2).to_table()
+    assert projected.column_names == ["name"]
+    assert projected.column("name").to_pylist() == ["bob"]
+    assert dataset.to_table().num_rows == 3
+
+
+def test_dataset_unaffected_by_later_writes(table_with_data: Table) -> None:
+    dataset = table_with_data.to_arrow_dataset()
+    fqn = table_with_data.fully_qualified_name
+    table_with_data.catalog.connection.execute(f"INSERT INTO {fqn} VALUES (4, 'dave', 40)")
+    table_with_data.delete("id = 1")
+    table_with_data.catalog.connection.execute("SELECT 42").fetchall()
+
+    assert dataset.count_rows() == 3
+    assert sorted(dataset.to_table().column("id").to_pylist()) == [1, 2, 3]
+    assert sorted(table_with_data.scan().to_arrow().column("id").to_pylist()) == [2, 3, 4]
+
+
+def test_dataset_applies_delete_files(catalog: Catalog) -> None:
+    # Enough rows to bypass data inlining, so the rows live in a Parquet data
+    # file and the delete lands in a separate delete file. A dataset read
+    # straight from the data files would return the deleted rows.
+    schema = Schema(NestedField(field_id=1, name="id", field_type=IntegerType(), required=True))
+    table = catalog.create_table("ds_delete_file_tbl", schema)
+    catalog.connection.execute(f"INSERT INTO {table.fully_qualified_name} SELECT range FROM range(1000)")
+    table.delete("id % 2 = 0")
+
+    files = catalog.fetchall("SELECT data_file, delete_file FROM ducklake_list_files('test_cat', 'ds_delete_file_tbl')")
+    assert len(files) >= 1
+    assert any(delete_file is not None for _, delete_file in files)
+
+    dataset = table.to_arrow_dataset()
+    assert dataset.count_rows() == 500
+    assert sorted(dataset.to_table().column("id").to_pylist()) == list(range(1, 1000, 2))
+    scan_dataset = table.scan().filter(GreaterThan("id", 900)).to_arrow_dataset()
+    assert sorted(scan_dataset.to_table().column("id").to_pylist()) == list(range(901, 1000, 2))
+
+
+def test_scan_dataset_unaffected_by_later_writes(table_with_data: Table) -> None:
+    dataset = table_with_data.scan().filter(GreaterThan("value", 15)).to_arrow_dataset()
+    table_with_data.delete("id = 3")
+    table_with_data.catalog.connection.execute("SELECT 42").fetchall()
+
+    assert dataset.count_rows() == 2
+    assert sorted(dataset.to_table().column("id").to_pylist()) == [2, 3]
+    assert dataset.to_table().num_rows == 2
+
+
 # -- DataScan.to_arrow_dataset -------------------------------------------------
 
 

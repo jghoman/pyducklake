@@ -274,6 +274,34 @@ def test_cli_expire_snapshots_actual(runner: CliRunner, meta_db: str, data_dir: 
     assert "Expired" in result.output
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_cli_expire_snapshots_older_than_and_versions_exclusive(
+    runner: CliRunner, meta_db: str, data_dir: str, dry_run: bool
+) -> None:
+    """--older-than and --versions together is a usage error, raised before the catalog is opened."""
+    args = ["expire-snapshots", "users", "--older-than", "2020-01-01", "--versions", "5"]
+    if dry_run:
+        args.append("--dry-run")
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + args)
+    assert result.exit_code == 2
+    assert "--older-than and --versions are mutually exclusive" in result.output
+    assert not os.path.exists(meta_db)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_cli_expire_snapshots_invalid_older_than_usage_error(
+    runner: CliRunner, meta_db: str, data_dir: str, dry_run: bool
+) -> None:
+    """A malformed --older-than is a usage error, raised before the catalog is opened."""
+    args = ["expire-snapshots", "users", "--older-than", "garbage"]
+    if dry_run:
+        args.append("--dry-run")
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + args)
+    assert result.exit_code == 2
+    assert "Invalid older_than value: 'garbage'" in result.output
+    assert not os.path.exists(meta_db)
+
+
 def test_cli_list_tables_json(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:
     """--output json list-tables produces valid JSON."""
     cat = _create_catalog(meta_db, data_dir)

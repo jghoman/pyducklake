@@ -479,6 +479,24 @@ def test_rollback_column_dropped_since_is_not_restored(table: Table) -> None:
     assert _rows(table) == [(1, "x", None)]
 
 
+def test_rollback_when_no_target_column_survives_raises(table: Table) -> None:
+    """Every column the table had at the target was dropped since: refused, nothing changed."""
+    table.append(_make_df([1], ["alice"]))
+    target = _head(table)
+    with table.update_schema() as update:
+        update.add_column("score", StringType())
+    with table.update_schema() as update:
+        update.drop_column("id")
+        update.drop_column("name")
+    before = len(table.snapshots())
+
+    with pytest.raises(ValueError, match="none of its columns at that snapshot exists now"):
+        table.rollback_to_snapshot(target)
+
+    assert len(table.snapshots()) == before
+    assert _rows(table) == [(None,)]
+
+
 def test_rollback_column_renamed_since_maps_by_id(table: Table) -> None:
     table.append(_make_df([1], ["alice"]))
     target = _head(table)
@@ -632,6 +650,19 @@ def test_rollback_rejects_non_integer_snapshot_id(table: Table, bad: object) -> 
     table.append(_make_df([1], ["alice"]))
     with pytest.raises(TypeError, match="snapshot_id"):
         table.rollback_to_snapshot(bad)  # type: ignore[arg-type]
+    assert _rows(table) == [(1, "alice")]
+
+
+def test_rollback_rejects_snapshot_id_whose_index_refuses(table: Table) -> None:
+    """An object with ``__index__`` that raises TypeError (as numpy.bool_ does) is rejected, without numpy."""
+
+    class RefusesIndex:
+        def __index__(self) -> int:
+            raise TypeError("not an integer")
+
+    table.append(_make_df([1], ["alice"]))
+    with pytest.raises(TypeError, match="snapshot_id must be an integer, not RefusesIndex"):
+        table.rollback_to_snapshot(RefusesIndex())  # type: ignore[arg-type]
     assert _rows(table) == [(1, "alice")]
 
 

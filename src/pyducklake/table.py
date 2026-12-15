@@ -286,10 +286,8 @@ class Table:
 
         row = self._catalog.connection.execute(
             f"SELECT id FROM ducklake_current_snapshot('{escape_string_literal(self._catalog.name)}')"
-        ).fetchone()
-        if row is None:
-            raise RuntimeError("ducklake_current_snapshot returned no row")
-        return int(row[0])
+        ).fetchall()
+        return int(row[0][0])
 
     def _rollback_column_map(self, snapshot_id: int) -> tuple[int, list[str], list[str]]:
         """Validate a rollback target and map current columns to the target's.
@@ -307,10 +305,7 @@ class Table:
         meta = quote_identifier(f"__ducklake_metadata_{self._catalog.name}")
         conn = self._catalog.connection
         n = snapshot_id
-        head_row = conn.execute(f"SELECT max(snapshot_id) FROM {meta}.ducklake_snapshot").fetchone()
-        if head_row is None or head_row[0] is None:
-            raise RuntimeError("the catalog has no snapshots")
-        head = int(head_row[0])
+        head = int(conn.execute(f"SELECT max(snapshot_id) FROM {meta}.ducklake_snapshot").fetchall()[0][0])
 
         if not conn.execute(f"SELECT 1 FROM {meta}.ducklake_snapshot WHERE snapshot_id = ?", [n]).fetchall():
             raise ValueError(f"Snapshot {snapshot_id} does not exist (it may have been expired)")

@@ -102,7 +102,10 @@ class View:
         return self.scan().to_pandas()
 
     def to_arrow_dataset(self) -> ds.Dataset:
-        """Return view results as a PyArrow Dataset."""
+        """Return view results as an in-memory PyArrow Dataset.
+
+        Materializes the full result; see :meth:`DataScan.to_arrow_dataset`.
+        """
         return self.scan().to_arrow_dataset()
 
     def refresh(self) -> View:

@@ -646,6 +646,10 @@ class Catalog:
         """Begin a multi-operation transaction.
 
         All table operations within the transaction are committed atomically.
+
+        Raises:
+            TransactionAlreadyActiveError: If a transaction is already open on
+                this catalog's connection (transactions do not nest).
         """
         from pyducklake.transaction import Transaction
 

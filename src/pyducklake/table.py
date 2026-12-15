@@ -698,15 +698,20 @@ class Table:
         types). Raises NoSuchTableError if the table no longer exists under
         this name.
         """
-        rows: list[tuple[str, str]] = self._catalog.connection.execute(
-            "SELECT column_name, data_type FROM information_schema.columns "
-            "WHERE table_catalog = ? AND table_schema = ? AND table_name = ? "
+        wanted = tuple(_fold_identifier_case(part) for part in (self._catalog.name, self.namespace, self.name))
+        # SQL lower() folds Unicode too, so it only narrows the rows; the ASCII-only match is done here.
+        rows: list[tuple[str, str, str, str, str]] = self._catalog.connection.execute(
+            "SELECT table_catalog, table_schema, table_name, column_name, data_type "
+            "FROM information_schema.columns "
+            "WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?) "
+            "AND lower(table_name) = lower(?) "
             "ORDER BY ordinal_position",
             [self._catalog.name, self.namespace, self.name],
         ).fetchall()
-        if not rows:
+        columns = {row[3]: row[4] for row in rows if tuple(_fold_identifier_case(part) for part in row[:3]) == wanted}
+        if not columns:
             raise NoSuchTableError(f"Table does not exist: {self.namespace}.{self.name}")
-        return {name: data_type for name, data_type in rows}
+        return columns
 
     # -- Partitioning ----------------------------------------------------------
 
@@ -850,11 +855,19 @@ class Table:
         Enables interop with engines that consume the PyArrow dataset API
         (DuckDB, Polars, DataFusion, Dask, etc.).
 
+        The full result is read into memory when this method is called;
+        memory use is proportional to the table (or snapshot) size. The
+        returned dataset is an in-memory dataset: it can be scanned any number
+        of times and later writes to the table do not change it. For tables
+        that do not fit in memory, use ``scan().to_arrow_batch_reader()``,
+        which returns the result in batches in a single pass.
+
         Args:
             snapshot_id: Optional snapshot for time travel.
 
         Returns:
-            A pyarrow.dataset.Dataset wrapping this table's data.
+            A pyarrow.dataset.Dataset over this table's data, materialized
+            in memory.
         """
         import pyarrow.dataset as ds
 

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
+import duckdb
 import pyarrow as pa
 import pytest
 
-from pyducklake import Catalog, DucklakeError, Schema, Table
+from pyducklake import Catalog, DucklakeError, Schema, Table, TransactionAlreadyActiveError
 from pyducklake.expressions import EqualTo
+from pyducklake.transaction import _connection_in_transaction
 from pyducklake.types import IntegerType, NestedField, StringType
 
 
@@ -185,6 +189,155 @@ def test_transaction_is_active_after_rollback(catalog: Catalog, table: Table) ->
 
     txn.rollback()
     assert txn.is_active is False
+
+
+# -- Guard against an already-open transaction (#127) -------------------------
+
+
+def test_connection_in_transaction_tracks_connection_state(catalog: Catalog, table: Table) -> None:
+    conn = catalog.connection
+    assert _connection_in_transaction(conn) is False
+
+    conn.execute("BEGIN TRANSACTION")
+    assert _connection_in_transaction(conn) is True
+    # Asking must not disturb the open transaction.
+    assert _connection_in_transaction(conn) is True
+    conn.execute("COMMIT")
+
+    assert _connection_in_transaction(conn) is False
+
+
+def test_connection_in_transaction_true_for_aborted_transaction(catalog: Catalog, table: Table) -> None:
+    conn = catalog.connection
+    conn.execute("BEGIN TRANSACTION")
+    with pytest.raises(duckdb.Error):
+        conn.execute("SELECT error('boom')")
+
+    assert _connection_in_transaction(conn) is True
+    conn.execute("ROLLBACK")
+    assert _connection_in_transaction(conn) is False
+
+
+@contextmanager
+def _using_catalog(catalog: Catalog) -> Iterator[None]:
+    """Make the DuckLake catalog the connection's default database, then restore it."""
+    conn = catalog.connection
+    row = conn.execute("SELECT current_database()").fetchone()
+    assert row is not None
+    previous = str(row[0])
+    conn.execute(f'USE "{catalog.name}"')
+    try:
+        yield
+    finally:
+        conn.execute(f'USE "{previous}"')
+
+
+def test_transaction_guard_under_use_catalog_outside_transaction(catalog: Catalog, table: Table) -> None:
+    with _using_catalog(catalog):
+        assert _connection_in_transaction(catalog.connection) is False
+        with catalog.begin_transaction() as txn:
+            txn.load_table("txn_tbl").append(_make_df([1], ["alice"], [10]))
+    assert table.scan().count() == 1
+
+
+def test_transaction_guard_under_use_catalog_inside_user_begin(catalog: Catalog, table: Table) -> None:
+    conn = catalog.connection
+    with _using_catalog(catalog):
+        conn.execute("BEGIN TRANSACTION")
+        conn.execute(f"INSERT INTO {table.fully_qualified_name} VALUES (1, 'alice', 10)")
+        assert _connection_in_transaction(conn) is True
+        with pytest.raises(TransactionAlreadyActiveError):
+            catalog.begin_transaction()
+        # Probing must not have aborted the open transaction.
+        conn.execute("COMMIT")
+    assert table.scan().count() == 1
+
+
+def test_transaction_already_active_error_is_ducklake_error() -> None:
+    assert issubclass(TransactionAlreadyActiveError, DucklakeError)
+
+
+def test_transaction_nested_raises_and_outer_survives(catalog: Catalog, table: Table) -> None:
+    outer = catalog.begin_transaction()
+    outer.load_table("txn_tbl").append(_make_df([1], ["alice"], [10]))
+
+    with pytest.raises(TransactionAlreadyActiveError, match="already open"):
+        catalog.begin_transaction()
+
+    # The failed nested begin must not have aborted the outer transaction.
+    outer.commit()
+    assert table.scan().count() == 1
+
+
+def test_transaction_nested_context_manager_raises(catalog: Catalog, table: Table) -> None:
+    with catalog.begin_transaction() as outer:
+        outer.load_table("txn_tbl").append(_make_df([1], ["alice"], [10]))
+        with pytest.raises(TransactionAlreadyActiveError):
+            with catalog.begin_transaction():
+                pass  # pragma: no cover
+
+    assert table.scan().count() == 1
+
+
+def test_transaction_inside_user_begin_raises(catalog: Catalog, table: Table) -> None:
+    conn = catalog.connection
+    conn.execute("BEGIN TRANSACTION")
+    table.append(_make_df([1], ["alice"], [10]))
+
+    with pytest.raises(TransactionAlreadyActiveError, match="already open"):
+        catalog.begin_transaction()
+
+    # The user's transaction is still usable and commits its work.
+    conn.execute("COMMIT")
+    assert table.scan().count() == 1
+
+
+def test_transaction_inside_aborted_user_transaction_raises(catalog: Catalog, table: Table) -> None:
+    conn = catalog.connection
+    conn.execute("BEGIN TRANSACTION")
+    with pytest.raises(duckdb.Error):
+        conn.execute("SELECT error('boom')")
+
+    with pytest.raises(TransactionAlreadyActiveError):
+        catalog.begin_transaction()
+    conn.execute("ROLLBACK")
+
+
+def test_transaction_begin_allowed_after_commit(catalog: Catalog, table: Table) -> None:
+    catalog.begin_transaction().commit()
+    txn = catalog.begin_transaction()
+    assert txn.is_active is True
+    txn.rollback()
+
+
+def test_transaction_begin_allowed_after_rollback(catalog: Catalog, table: Table) -> None:
+    catalog.begin_transaction().rollback()
+    txn = catalog.begin_transaction()
+    assert txn.is_active is True
+    txn.rollback()
+
+
+def test_transaction_begin_allowed_after_context_manager_exception(catalog: Catalog, table: Table) -> None:
+    with pytest.raises(RuntimeError):
+        with catalog.begin_transaction():
+            raise RuntimeError("boom")
+
+    with catalog.begin_transaction() as txn:
+        txn.load_table("txn_tbl").append(_make_df([1], ["alice"], [10]))
+    assert table.scan().count() == 1
+
+
+def test_transaction_begin_allowed_after_failed_commit(catalog: Catalog, table: Table) -> None:
+    txn = catalog.begin_transaction()
+    txn.load_table("txn_tbl").append(_make_df([1], ["alice"], [10]))
+    # A concurrent schema change on another cursor makes the commit conflict.
+    catalog.connection.cursor().execute(f"ALTER TABLE {table.fully_qualified_name} ADD COLUMN extra INTEGER")
+    with pytest.raises(duckdb.TransactionException):
+        txn.commit()
+
+    # DuckDB ends the transaction on a failed COMMIT, so the connection is free.
+    assert _connection_in_transaction(catalog.connection) is False
+    catalog.begin_transaction().rollback()
 
 
 def test_transaction_append_and_delete_same_table(catalog: Catalog, table: Table) -> None:

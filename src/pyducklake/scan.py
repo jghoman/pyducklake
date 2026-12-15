@@ -168,10 +168,37 @@ class DataScan:
         conn = connection if connection is not None else self._table.catalog.connection
         return conn.sql(sql)
 
-    def to_arrow_batch_reader(self) -> pa.RecordBatchReader:
-        """Execute scan and return a streaming Arrow RecordBatchReader."""
-        result: pa.RecordBatchReader = self.to_duckdb().to_arrow_reader()
-        return result
+    def to_arrow_batch_reader(self, *, batch_size: int | None = None) -> pa.RecordBatchReader:
+        """Execute scan and return a single-pass Arrow RecordBatchReader.
+
+        The result is returned in batches as the reader is consumed; the
+        whole result is not held at once. Peak memory depends on the batch
+        size and on the platform's allocator: on macOS, large batches of long
+        strings can leave process memory high after they are freed, and a
+        smaller ``batch_size`` (e.g. 122880) avoids it.
+
+        The reader runs on the catalog's DuckDB connection. Any other
+        statement on that connection (through the catalog, its tables, or
+        ``catalog.connection``) before the reader is exhausted ends the
+        stream early, with no error. Consume it fully first.
+
+        Args:
+            batch_size: Rows per batch. ``None`` uses DuckDB's default
+                (1,000,000).
+
+        Raises:
+            TypeError: If ``batch_size`` is not an int (bool is rejected).
+            ValueError: If ``batch_size`` is not positive.
+        """
+        if batch_size is None:
+            result: pa.RecordBatchReader = self.to_duckdb().to_arrow_reader()
+            return result
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError(f"batch_size must be an int, got {type(batch_size).__name__}")
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
+        sized: pa.RecordBatchReader = self.to_duckdb().to_arrow_reader(batch_size)
+        return sized
 
     def to_polars(self) -> pl.DataFrame:
         """Execute scan and return a Polars DataFrame.
@@ -206,6 +233,12 @@ class DataScan:
         """Return scan results as a PyArrow Dataset.
 
         Preserves any filters, projections, and time travel settings.
+
+        The full result is read into memory when this method is called;
+        memory use is proportional to the result size. The returned dataset
+        is an in-memory dataset: it can be scanned any number of times and
+        later writes to the table do not change it. For results that do not
+        fit in memory, use :meth:`to_arrow_batch_reader`.
         """
         import pyarrow.dataset as ds
 

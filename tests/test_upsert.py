@@ -753,6 +753,49 @@ def test_upsert_on_renamed_table_raises_no_such_table(catalog: Catalog, table: T
     assert catalog.load_table(("main", "upsert_tbl_renamed")).scan().count() == 0
 
 
+@pytest.mark.parametrize("identifier", [("MAIN", "upsert_tbl"), ("main", "UPSERT_TBL"), ("Main", "Upsert_Tbl")])
+def test_upsert_through_handle_spelled_in_other_ascii_case(
+    catalog: Catalog, table: Table, identifier: tuple[str, str]
+) -> None:
+    """DuckDB resolves "MAIN"."UPSERT_TBL" to main.upsert_tbl, so a handle spelled that way must upsert."""
+    table.append(_make_arrow_table([1], ["alice"], [10]))
+    handle = Table(identifier, table.schema, catalog)
+    result = handle.upsert(_make_arrow_table([1, 2], ["alice-v2", "bob"], [11, 20]), join_cols=["id"])
+    assert (result.rows_updated, result.rows_inserted) == (1, 1)
+    assert _rows_by_id(table) == {
+        1: {"id": 1, "name": "alice-v2", "value": 11},
+        2: {"id": 2, "name": "bob", "value": 20},
+    }
+
+
+def test_upsert_through_handle_created_in_other_ascii_case(catalog: Catalog) -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="id", field_type=IntegerType(), required=True),
+        NestedField(field_id=2, name="name", field_type=StringType()),
+        NestedField(field_id=3, name="value", field_type=IntegerType()),
+    )
+    handle = catalog.create_table(("MAIN", "t"), schema)
+    result = handle.upsert(_make_arrow_table([1], ["alice"], [10]), join_cols=["id"])
+    assert result.rows_inserted == 1
+
+
+def test_upsert_through_catalog_spelled_in_other_ascii_case(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    tbl = Catalog("Mixed_Cat", str(tmp_path / "meta.duckdb"), data_path=str(data_dir)).create_table(
+        "t", Schema(NestedField(field_id=1, name="id", field_type=IntegerType(), required=True))
+    )
+    assert tbl.upsert(pa.table({"id": pa.array([1], type=pa.int32())}), join_cols=["id"]).rows_inserted == 1
+
+
+def test_upsert_through_handle_differing_only_in_non_ascii_case_raises(catalog: Catalog) -> None:
+    """DuckDB does not fold "Ä" to "ä", so a handle for "Ä" must not resolve to table "ä"."""
+    catalog.create_table("ä", Schema(NestedField(field_id=1, name="id", field_type=IntegerType(), required=True)))
+    handle = Table(("main", "Ä"), catalog.load_table("ä").schema, catalog)
+    with pytest.raises(NoSuchTableError):
+        handle.upsert(pa.table({"id": pa.array([1], type=pa.int32())}), join_cols=["id"])
+
+
 @pytest.mark.parametrize(
     ("join_cols", "message"),
     [

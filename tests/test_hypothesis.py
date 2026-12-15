@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import tempfile
+from typing import Any
 
+import duckdb
 import pyarrow as pa
 import pytest
 from hypothesis import event, given, note, settings
@@ -166,6 +168,57 @@ class TestAppendAccumulation:
 # Property: overwrite replaces all data
 # ---------------------------------------------------------------------------
 
+_INT32 = st.integers(min_value=-(2**31), max_value=2**31 - 1)
+
+
+def _draw_overwrite_filter(data: st.DataObject, df: pa.Table) -> BooleanExpression | str | None:
+    """Draw an overwrite filter; None means "call overwrite() without a filter".
+
+    The string and expression forms are both ``"value" > v``.  The threshold
+    is usually one of ``df``'s values, so partial matches are common.
+    """
+    kind = data.draw(st.sampled_from(["none", "always-true", "always-false", "expression", "string"]))
+    if kind == "none":
+        return None
+    if kind == "always-true":
+        return AlwaysTrue()
+    if kind == "always-false":
+        return AlwaysFalse()
+    present = [v for v in df.column("value").to_pylist() if v is not None]
+    thresholds = st.one_of(st.sampled_from(present), _INT32) if present else _INT32
+    threshold = data.draw(thresholds)
+    if kind == "expression":
+        return GreaterThan("value", threshold)
+    return f'"value" > {threshold}'
+
+
+def _with_null_values(data: st.DataObject, df: pa.Table) -> pa.Table:
+    """Replace a drawn subset of the nullable "value" column with NULLs."""
+    mask = data.draw(st.lists(st.booleans(), min_size=df.num_rows, max_size=df.num_rows))
+    values = [None if null else v for v, null in zip(df.column("value").to_pylist(), mask, strict=True)]
+    return df.set_column(df.schema.get_field_index("value"), "value", pa.array(values, type=pa.int32()))
+
+
+def _overwrite_filter_matches(overwrite_filter: BooleanExpression | str | None, row: tuple[Any, ...]) -> bool:
+    """Python model of which existing rows an overwrite filter deletes."""
+    if overwrite_filter is None or overwrite_filter == AlwaysTrue():
+        return True
+    if overwrite_filter == AlwaysFalse():
+        return False
+    if isinstance(overwrite_filter, GreaterThan):
+        threshold = int(overwrite_filter.value)
+    else:
+        assert isinstance(overwrite_filter, str)
+        threshold = int(overwrite_filter.rsplit(" ", 1)[1])
+    value = row[2]
+    return value is not None and value > threshold
+
+
+def _arrow_rows(tbl: pa.Table) -> list[tuple[Any, ...]]:
+    """(id, name, value) rows, in a stable order."""
+    columns = [tbl.column(name).to_pylist() for name in ("id", "name", "value")]
+    return sorted(zip(*columns, strict=True), key=repr)
+
 
 class TestOverwrite:
     @given(data=st.data())
@@ -178,6 +231,61 @@ class TestOverwrite:
         df2 = data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=0, max_rows=20))
         table.overwrite(df2)
         assert table.scan().count() == df2.num_rows
+
+    @given(data=st.data())
+    @settings(max_examples=25, deadline=None)
+    def test_overwrite_is_at_most_one_snapshot_and_keeps_unmatched_rows(self, data: st.DataObject) -> None:
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+        df1 = _with_null_values(data, data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=0, max_rows=20)))
+        table.append(df1)
+        overwrite_filter = _draw_overwrite_filter(data, df1)
+        df2 = data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=0, max_rows=20))
+        snapshots_before = len(table.snapshots())
+
+        if overwrite_filter is None:
+            table.overwrite(df2)
+        else:
+            table.overwrite(df2, overwrite_filter=overwrite_filter)
+
+        kept = [row for row in _arrow_rows(df1) if not _overwrite_filter_matches(overwrite_filter, row)]
+        assert _arrow_rows(table.scan().to_arrow()) == sorted(kept + _arrow_rows(df2), key=repr)
+        # One snapshot for the whole DELETE + INSERT; none if nothing changed.
+        changed = len(kept) < df1.num_rows or df2.num_rows > 0
+        assert len(table.snapshots()) == snapshots_before + int(changed)
+
+    @given(data=st.data())
+    @settings(max_examples=25, deadline=None)
+    def test_failed_overwrite_leaves_table_unchanged(self, data: st.DataObject) -> None:
+        """An INSERT leg that fails after the DELETE leg rolls back both (#115)."""
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+        df1 = _with_null_values(data, data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=1, max_rows=20)))
+        table.append(df1)
+        overwrite_filter = _draw_overwrite_filter(data, df1)
+        good = _arrow_rows(data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=0, max_rows=20)))
+        # One NULL in the required "id" column makes the INSERT fail.
+        position = data.draw(st.integers(min_value=0, max_value=len(good)))
+        rows = [*good[:position], (None, "bad", 0), *good[position:]]
+        bad = pa.table(
+            {
+                "id": pa.array([r[0] for r in rows], type=pa.int32()),
+                "name": pa.array([r[1] for r in rows], type=pa.string()),
+                "value": pa.array([r[2] for r in rows], type=pa.int32()),
+            }
+        )
+        before = _arrow_rows(table.scan().to_arrow())
+        snapshots_before = len(table.snapshots())
+
+        with pytest.raises(duckdb.ConstraintException):
+            if overwrite_filter is None:
+                table.overwrite(bad)
+            else:
+                table.overwrite(bad, overwrite_filter=overwrite_filter)
+
+        assert _arrow_rows(table.scan().to_arrow()) == before
+        assert len(table.snapshots()) == snapshots_before
+        assert _connection_in_transaction(cat.connection) is False
 
 
 # ---------------------------------------------------------------------------

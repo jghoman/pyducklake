@@ -18,6 +18,7 @@ from pyducklake.partitioning import PartitionSpec
 from pyducklake.schema import Schema
 from pyducklake.snapshot import Snapshot
 from pyducklake.sorting import SortOrder
+from pyducklake.transaction import join_or_begin_transaction
 
 if TYPE_CHECKING:
     import pyarrow.dataset as ds
@@ -472,9 +473,25 @@ class Table:
         If overwrite_filter is AlwaysTrue or not provided, truncates and inserts.
         Otherwise, deletes matching rows then inserts.
 
-        Does not manage its own transaction — relies on the caller (or DuckDB
-        auto-commit) for atomicity.  This allows overwrite to be used inside
-        an explicit :class:`Transaction` without nesting conflicts.
+        Atomic: outside a transaction, the DELETE and INSERT run in one
+        transaction of their own (one snapshot; none when nothing is deleted
+        and the source is empty), so the table ends with the new contents or,
+        if either fails, as it was; the error is re-raised.
+        One exception: if the COMMIT itself fails against a remote metadata
+        backend, whether it took effect can be unknown.  Because the DELETE
+        and INSERT commit together, a concurrent writer that commits to the
+        table in between makes overwrite raise a transaction conflict.  An
+        error from unregistering the source after a successful commit is
+        raised too, with the new contents already saved.
+
+        Inside an open transaction (a :class:`Transaction` or a raw
+        ``BEGIN``), overwrite joins it and leaves commit and rollback to the
+        caller.  If overwrite raises there, roll the transaction back; do not
+        commit it.
+
+        The INSERT is bound (``EXPLAIN``) before the DELETE runs, so a source
+        whose columns do not fit the table fails without deleting anything,
+        in either case.
         """
         arrow_table = self._to_arrow_table(df)
         order = self._sort_order_clause()
@@ -489,17 +506,26 @@ class Table:
                 where = overwrite_filter.to_sql()
 
             fqn = self.fully_qualified_name
-            if where:
-                conn.execute(f"DELETE FROM {fqn} WHERE {where}")
-            else:
-                conn.execute(f"DELETE FROM {fqn}")
-
+            insert_sql = f"INSERT INTO {fqn} SELECT * FROM _pyducklake_tmp_overwrite"
             if order:
-                conn.execute(f"INSERT INTO {fqn} SELECT * FROM _pyducklake_tmp_overwrite ORDER BY {order}")
-            else:
-                conn.execute(f"INSERT INTO {fqn} SELECT * FROM _pyducklake_tmp_overwrite")
-        finally:
-            conn.unregister("_pyducklake_tmp_overwrite")
+                insert_sql += f" ORDER BY {order}"
+            # Binder errors do not abort an enclosing transaction, so one raised
+            # by the INSERT after the DELETE would let a caller commit the DELETE
+            # alone.  EXPLAIN binds the INSERT without running it.
+            conn.execute(f"EXPLAIN {insert_sql}")
+            with join_or_begin_transaction(conn):
+                if where:
+                    conn.execute(f"DELETE FROM {fqn} WHERE {where}")
+                else:
+                    conn.execute(f"DELETE FROM {fqn}")
+                conn.execute(insert_sql)
+        except BaseException as exc:
+            try:
+                conn.unregister("_pyducklake_tmp_overwrite")
+            except Exception as unregister_exc:
+                exc.add_note(f"Unregistering the source view also failed: {unregister_exc!r}")
+            raise
+        conn.unregister("_pyducklake_tmp_overwrite")
 
     # -- Delete ----------------------------------------------------------------
 

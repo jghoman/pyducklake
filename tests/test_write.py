@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
+import duckdb
 import pyarrow as pa
 import pytest
 
 from pyducklake import Catalog, Schema, Table
-from pyducklake.expressions import EqualTo, GreaterThan
+from pyducklake.expressions import AlwaysFalse, AlwaysTrue, BooleanExpression, EqualTo, GreaterThan
+from pyducklake.table import ArrowCompatible
+from pyducklake.transaction import _connection_in_transaction
 from pyducklake.types import IntegerType, NestedField, StringType
 
 
@@ -129,6 +134,391 @@ def test_overwrite_empty_df_with_filter(table: Table) -> None:
     assert result.column("id").to_pylist() == [1]
 
 
+# -- Overwrite atomicity (#115) ------------------------------------------------
+
+
+class _ArrowStreamWrapper:
+    """Minimal object exposing only the Arrow PyCapsule stream interface."""
+
+    def __init__(self, tbl: pa.Table) -> None:
+        self._tbl = tbl
+
+    def __arrow_c_stream__(self, requested_schema: object = None) -> object:
+        return self._tbl.__arrow_c_stream__(requested_schema)  # type: ignore[no-untyped-call]
+
+
+def _arrow_cast_failure() -> ArrowCompatible:
+    # "id" cannot be cast to INTEGER: the DELETE succeeds, the INSERT fails.
+    return pa.table({"id": ["not_an_int"], "name": ["x"], "value": pa.array([1], type=pa.int32())})
+
+
+def _arrow_not_null_failure() -> ArrowCompatible:
+    # "id" is a required column: the DELETE succeeds, the INSERT fails.
+    return pa.table(
+        {
+            "id": pa.array([None], type=pa.int32()),
+            "name": ["x"],
+            "value": pa.array([1], type=pa.int32()),
+        }
+    )
+
+
+def _polars_cast_failure() -> ArrowCompatible:
+    import polars as pl
+
+    df: ArrowCompatible = pl.DataFrame({"id": ["not_an_int"], "name": ["x"], "value": [1]})
+    return df
+
+
+def _polars_not_null_failure() -> ArrowCompatible:
+    import polars as pl
+
+    df: ArrowCompatible = pl.DataFrame(
+        {"id": pl.Series([None], dtype=pl.Int32), "name": ["x"], "value": pl.Series([1], dtype=pl.Int32)}
+    )
+    return df
+
+
+_FAILING_SOURCES: dict[str, Callable[[], ArrowCompatible]] = {
+    "arrow-cast": _arrow_cast_failure,
+    "arrow-not-null": _arrow_not_null_failure,
+    "polars-cast": _polars_cast_failure,
+    "polars-not-null": _polars_not_null_failure,
+    "pycapsule-cast": lambda: _ArrowStreamWrapper(_arrow_cast_failure()),  # type: ignore[arg-type]
+    "pycapsule-not-null": lambda: _ArrowStreamWrapper(_arrow_not_null_failure()),  # type: ignore[arg-type]
+}
+
+_OVERWRITE_FILTERS: dict[str, BooleanExpression | str | None] = {
+    "default": None,
+    "always-true": AlwaysTrue(),
+    "always-false": AlwaysFalse(),
+    "string": "value > 15",
+    "expression": GreaterThan("value", 15),
+}
+
+
+def _overwrite(table: Table, df: ArrowCompatible, overwrite_filter: BooleanExpression | str | None) -> None:
+    if overwrite_filter is None:
+        table.overwrite(df)
+    else:
+        table.overwrite(df, overwrite_filter=overwrite_filter)
+
+
+def _rows(table: Table) -> list[tuple[object, ...]]:
+    result = table.scan().to_arrow()
+    rows = zip(*(result.column(name).to_pylist() for name in ("id", "name", "value")), strict=True)
+    return sorted(rows, key=lambda row: str(row))
+
+
+@pytest.mark.parametrize("filter_name", list(_OVERWRITE_FILTERS))
+@pytest.mark.parametrize("source_name", list(_FAILING_SOURCES))
+def test_overwrite_failed_insert_leaves_table_unchanged(table: Table, source_name: str, filter_name: str) -> None:
+    table.append(_make_arrow_table([1, 2, 3], ["alice", "bob", "carol"], [10, 20, 30]))
+    before = _rows(table)
+    snapshots_before = len(table.snapshots())
+    conn = table.catalog.connection
+
+    with pytest.raises((duckdb.ConversionException, duckdb.ConstraintException)):
+        _overwrite(table, _FAILING_SOURCES[source_name](), _OVERWRITE_FILTERS[filter_name])
+
+    assert _rows(table) == before
+    assert len(table.snapshots()) == snapshots_before
+    assert _connection_in_transaction(conn) is False
+    # The catalog stays usable for the next overwrite.
+    table.overwrite(_make_arrow_table([4], ["dave"], [40]))
+    assert _rows(table) == [(4, "dave", 40)]
+
+
+@pytest.mark.parametrize(
+    "overwrite_filter",
+    [None, AlwaysTrue(), "value > 15", GreaterThan("value", 15)],
+    ids=["default", "always-true", "string", "expression"],
+)
+def test_overwrite_creates_one_snapshot(table: Table, overwrite_filter: BooleanExpression | str | None) -> None:
+    table.append(_make_arrow_table([1, 2, 3], ["alice", "bob", "carol"], [10, 20, 30]))
+    snapshots_before = len(table.snapshots())
+
+    _overwrite(table, _make_arrow_table([4], ["dave"], [40]), overwrite_filter)
+
+    assert len(table.snapshots()) == snapshots_before + 1
+
+
+class _ConflictOnCommit:
+    """Connection proxy that commits a conflicting statement on another cursor just before COMMIT."""
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection, conflicting_sql: str) -> None:
+        self._conn = conn
+        self._conflicting_sql: str | None = conflicting_sql
+
+    def execute(self, sql: str, *args: Any, **kwargs: Any) -> duckdb.DuckDBPyConnection:
+        if sql.strip().upper() == "COMMIT" and self._conflicting_sql is not None:
+            self._conn.cursor().execute(self._conflicting_sql)
+            self._conflicting_sql = None
+        return self._conn.execute(sql, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+def test_overwrite_failed_commit_leaves_table_unchanged(
+    catalog: Catalog, table: Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table.append(_make_arrow_table([1, 2, 3], ["alice", "bob", "carol"], [10, 20, 30]))
+    real_conn = catalog.connection
+    proxy = _ConflictOnCommit(real_conn, f"DELETE FROM {table.fully_qualified_name} WHERE id = 1")
+    monkeypatch.setattr(catalog, "_conn", proxy)
+
+    with pytest.raises(duckdb.TransactionException, match="conflict"):
+        table.overwrite(_make_arrow_table([4], ["dave"], [40]))
+
+    monkeypatch.setattr(catalog, "_conn", real_conn)
+    # Only the concurrent delete landed; none of the overwrite did.
+    assert _rows(table) == [(2, "bob", 20), (3, "carol", 30)]
+    assert _connection_in_transaction(real_conn) is False
+    table.overwrite(_make_arrow_table([4], ["dave"], [40]))
+    assert _rows(table) == [(4, "dave", 40)]
+
+
+def test_overwrite_joins_caller_transaction(catalog: Catalog, table: Table) -> None:
+    table.append(_make_arrow_table([1, 2], ["alice", "bob"], [10, 20]))
+    txn = catalog.begin_transaction()
+
+    table.overwrite(_make_arrow_table([3], ["carol"], [30]))
+
+    # overwrite() neither committed nor ended the caller's transaction.
+    assert txn.is_active is True
+    assert _connection_in_transaction(catalog.connection) is True
+    txn.rollback()
+    assert _rows(table) == [(1, "alice", 10), (2, "bob", 20)]
+
+
+def test_overwrite_joins_user_begin(catalog: Catalog, table: Table) -> None:
+    table.append(_make_arrow_table([1, 2], ["alice", "bob"], [10, 20]))
+    conn = catalog.connection
+    conn.execute("BEGIN TRANSACTION")
+
+    table.overwrite(_make_arrow_table([3], ["carol"], [30]), overwrite_filter="id = 1")
+
+    assert _connection_in_transaction(conn) is True
+    conn.execute("ROLLBACK")
+    assert _rows(table) == [(1, "alice", 10), (2, "bob", 20)]
+
+
+def test_overwrite_in_caller_transaction_is_one_snapshot_with_other_writes(catalog: Catalog, table: Table) -> None:
+    table.append(_make_arrow_table([1], ["alice"], [10]))
+    snapshots_before = len(table.snapshots())
+
+    with catalog.begin_transaction():
+        table.overwrite(_make_arrow_table([2], ["bob"], [20]))
+        table.append(_make_arrow_table([3], ["carol"], [30]))
+
+    assert len(table.snapshots()) == snapshots_before + 1
+    assert _rows(table) == [(2, "bob", 20), (3, "carol", 30)]
+
+
+def test_overwrite_failed_insert_aborts_caller_transaction(catalog: Catalog, table: Table) -> None:
+    """The original error propagates; the caller's transaction is left open but aborted."""
+    table.append(_make_arrow_table([1, 2], ["alice", "bob"], [10, 20]))
+    txn = catalog.begin_transaction()
+    table.append(_make_arrow_table([3], ["carol"], [30]))
+
+    with pytest.raises(duckdb.ConstraintException) as excinfo:
+        table.overwrite(_arrow_not_null_failure())
+
+    assert any("must be rolled back" in note for note in excinfo.value.__notes__)
+    assert txn.is_active is True
+    with pytest.raises(duckdb.TransactionException, match="aborted"):
+        table.append(_make_arrow_table([4], ["dave"], [40]))
+    txn.rollback()
+    assert _rows(table) == [(1, "alice", 10), (2, "bob", 20)]
+
+
+def test_overwrite_failed_insert_then_caller_commit_keeps_nothing(catalog: Catalog, table: Table) -> None:
+    """Pins DuckDB behaviour: COMMIT of an aborted transaction rolls it back without raising."""
+    table.append(_make_arrow_table([1, 2], ["alice", "bob"], [10, 20]))
+    txn = catalog.begin_transaction()
+    table.append(_make_arrow_table([3], ["carol"], [30]))
+
+    with pytest.raises(duckdb.ConstraintException):
+        table.overwrite(_arrow_not_null_failure())
+    txn.commit()
+
+    assert _connection_in_transaction(catalog.connection) is False
+    assert _rows(table) == [(1, "alice", 10), (2, "bob", 20)]
+
+
+# A binder error does not abort an enclosing transaction, so it must be raised
+# before the DELETE runs; otherwise a caller that commits keeps the DELETE alone.
+_BINDER_FAILURES: dict[str, pa.Table] = {
+    "extra-column": pa.table(
+        {
+            "id": pa.array([9], type=pa.int32()),
+            "name": ["x"],
+            "value": pa.array([1], type=pa.int32()),
+            "extra": pa.array([1], type=pa.int32()),
+        }
+    ),
+    "missing-column": pa.table({"id": pa.array([9], type=pa.int32()), "name": ["x"]}),
+    # Columns map by position, so a wrong name only fails where it is referenced:
+    # the ORDER BY of a sorted table.
+    "wrong-column-name": pa.table(
+        {"id": pa.array([9], type=pa.int32()), "nm": ["x"], "value": pa.array([1], type=pa.int32())}
+    ),
+}
+
+_BINDER_CASES = [
+    ("extra-column", False),
+    ("extra-column", True),
+    ("missing-column", False),
+    ("missing-column", True),
+    ("wrong-column-name", True),
+]
+
+
+@pytest.mark.parametrize("context", ["none", "transaction", "user-begin"])
+@pytest.mark.parametrize(
+    ("source_name", "sorted_table"),
+    _BINDER_CASES,
+    ids=[f"{name}-{'sorted' if s else 'unsorted'}" for name, s in _BINDER_CASES],
+)
+def test_overwrite_binder_error_leaves_table_and_caller_transaction_intact(
+    catalog: Catalog, table: Table, source_name: str, sorted_table: bool, context: str
+) -> None:
+    if sorted_table:
+        table.update_sort_order().add_field("name").commit()
+    table.append(_make_arrow_table([1, 2, 3], ["alice", "bob", "carol"], [10, 20, 30]))
+    snapshots_before = len(table.snapshots())
+    conn = catalog.connection
+    txn = None
+    if context == "transaction":
+        txn = catalog.begin_transaction()
+    elif context == "user-begin":
+        conn.execute("BEGIN TRANSACTION")
+    if context != "none":
+        table.append(_make_arrow_table([4], ["dave"], [40]))
+    expected = _rows(table)
+
+    with pytest.raises(duckdb.BinderException):
+        table.overwrite(_BINDER_FAILURES[source_name])
+
+    # Read inside the caller's transaction, if any: the DELETE never ran.
+    assert _rows(table) == expected
+    if context == "none":
+        assert _connection_in_transaction(conn) is False
+        assert len(table.snapshots()) == snapshots_before
+    else:
+        # The caller's transaction is still usable, and committing it keeps
+        # the previous rows plus the caller's own earlier write.
+        assert _connection_in_transaction(conn) is True
+        assert conn.execute("SELECT 1").fetchall() == [(1,)]
+        if txn is not None:
+            txn.commit()
+        else:
+            conn.execute("COMMIT")
+    assert _rows(table) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_filter", ['"no_such_column" > 1', GreaterThan("no_such_column", 1)], ids=["string", "expression"]
+)
+def test_overwrite_failed_delete_leaves_table_unchanged(table: Table, bad_filter: BooleanExpression | str) -> None:
+    table.append(_make_arrow_table([1, 2, 3], ["alice", "bob", "carol"], [10, 20, 30]))
+    before = _rows(table)
+
+    with pytest.raises(duckdb.BinderException):
+        table.overwrite(_make_arrow_table([4], ["dave"], [40]), overwrite_filter=bad_filter)
+
+    assert _rows(table) == before
+    assert _connection_in_transaction(table.catalog.connection) is False
+
+
+class _InterruptOnInsert:
+    """Connection proxy that raises KeyboardInterrupt instead of running an INSERT."""
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+        self._conn = conn
+
+    def execute(self, sql: str, *args: Any, **kwargs: Any) -> duckdb.DuckDBPyConnection:
+        if sql.startswith("INSERT"):
+            raise KeyboardInterrupt
+        return self._conn.execute(sql, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+def test_overwrite_keyboard_interrupt_rolls_back(
+    catalog: Catalog, table: Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table.append(_make_arrow_table([1, 2, 3], ["alice", "bob", "carol"], [10, 20, 30]))
+    before = _rows(table)
+    real_conn = catalog.connection
+    monkeypatch.setattr(catalog, "_conn", _InterruptOnInsert(real_conn))
+
+    with pytest.raises(KeyboardInterrupt):
+        table.overwrite(_make_arrow_table([4], ["dave"], [40]))
+
+    monkeypatch.setattr(catalog, "_conn", real_conn)
+    assert _rows(table) == before
+    assert _connection_in_transaction(real_conn) is False
+
+
+class _FailingUnregister:
+    """Connection proxy whose ``unregister`` raises without unregistering."""
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection, error: BaseException) -> None:
+        self._conn = conn
+        self._error = error
+
+    def unregister(self, name: str) -> duckdb.DuckDBPyConnection:
+        raise self._error
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+def test_overwrite_unregister_failure_keeps_insert_error(
+    catalog: Catalog, table: Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table.append(_make_arrow_table([1], ["alice"], [10]))
+    before = _rows(table)
+    real_conn = catalog.connection
+    monkeypatch.setattr(catalog, "_conn", _FailingUnregister(real_conn, duckdb.ConnectionException("injected")))
+    null_id = pa.table(
+        {
+            "id": pa.array([None], type=pa.int32()),
+            "name": pa.array(["bob"], type=pa.string()),
+            "value": pa.array([20], type=pa.int32()),
+        }
+    )
+
+    with pytest.raises(duckdb.ConstraintException) as excinfo:
+        table.overwrite(null_id)
+
+    monkeypatch.setattr(catalog, "_conn", real_conn)
+    assert any("Unregistering the source view also failed" in note for note in excinfo.value.__notes__)
+    assert _rows(table) == before
+    assert _connection_in_transaction(real_conn) is False
+
+
+@pytest.mark.parametrize("layout", ["sorted", "partitioned"])
+def test_overwrite_failed_insert_on_sorted_or_partitioned_table(table: Table, layout: str) -> None:
+    if layout == "sorted":
+        table.update_sort_order().add_field("name").commit()
+    else:
+        table.update_spec().add_field("value").commit()
+    table.append(_make_arrow_table([1, 2, 3], ["alice", "bob", "carol"], [10, 20, 30]))
+    before = _rows(table)
+    snapshots_before = len(table.snapshots())
+
+    with pytest.raises(duckdb.ConstraintException):
+        table.overwrite(_arrow_not_null_failure(), overwrite_filter="value > 15")
+
+    assert _rows(table) == before
+    assert len(table.snapshots()) == snapshots_before
+    assert _connection_in_transaction(table.catalog.connection) is False
+
+
 # -- Round-trip ----------------------------------------------------------------
 
 
@@ -139,8 +529,7 @@ def test_overwrite_rollback_on_error(table: Table) -> None:
     assert table.scan().count() == 2
 
     # Attempt overwrite with type-mismatched data inside an explicit transaction.
-    # overwrite() itself does not manage transactions; callers must use
-    # catalog.begin_transaction() for atomicity across DELETE + INSERT.
+    # overwrite() joins the caller's transaction, which rolls back on exit.
     bad_df = pa.table(
         {
             "id": pa.array(["not_an_int"], type=pa.string()),

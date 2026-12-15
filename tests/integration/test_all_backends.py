@@ -13,6 +13,7 @@ import pytest
 
 from pyducklake import (
     Catalog,
+    DucklakeError,
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
     NoSuchNamespaceError,
@@ -325,6 +326,47 @@ class TestSnapshots:
         result = tbl.scan().with_snapshot(first_data_snap.snapshot_id).to_arrow()
         assert result.num_rows == 1
         assert result.column("id").to_pylist() == [1]
+
+
+class TestRollbackToSnapshot:
+    """rollback_to_snapshot reads DuckLake metadata tables directly; check each backend."""
+
+    def test_rollback_one_snapshot_maps_columns_by_id(
+        self, catalog: Catalog, simple_schema: Schema, request: pytest.FixtureRequest
+    ) -> None:
+        _mysql_xfail(request)
+        tbl = catalog.create_table("rb", simple_schema)
+        tbl.append(pa.table({"id": [1, 2, 2], "name": ["a", "b", "b"], "value": [1.0, None, None]}))
+        target = tbl.snapshots()[-1].snapshot_id
+        with tbl.update_schema() as update:
+            update.rename_column("name", "label")
+            update.add_column("extra", IntegerType())
+        tbl.append(pa.table({"id": [3], "label": ["c"], "value": [3.0], "extra": [9]}))
+        before = len(tbl.snapshots())
+
+        tbl.rollback_to_snapshot(target)
+
+        rows = sorted(tuple(r.values()) for r in tbl.scan().to_arrow().to_pylist())
+        assert rows == [(1, "a", 1.0, None), (2, "b", None, None), (2, "b", None, None)]
+        assert len(tbl.snapshots()) == before + 1
+        tbl.rollback_to_snapshot(tbl.snapshots()[-1].snapshot_id)  # the head: no snapshot
+        assert len(tbl.snapshots()) == before + 1
+
+    def test_rollback_refused_inside_transaction(
+        self, catalog: Catalog, simple_schema: Schema, request: pytest.FixtureRequest
+    ) -> None:
+        _mysql_xfail(request)
+        tbl = catalog.create_table("rb_txn", simple_schema)
+        tbl.append(pa.table({"id": [1], "name": ["a"], "value": [1.0]}))
+        target = tbl.snapshots()[-1].snapshot_id
+        tbl.append(pa.table({"id": [2], "name": ["b"], "value": [2.0]}))
+
+        with catalog.begin_transaction() as txn:
+            with pytest.raises(DucklakeError, match="inside a transaction"):
+                txn.load_table("rb_txn").rollback_to_snapshot(target)
+            txn.load_table("rb_txn").append(pa.table({"id": [3], "name": ["c"], "value": [3.0]}))
+
+        assert sorted(tbl.scan().to_arrow().column("id").to_pylist()) == [1, 2, 3]
 
 
 # ---------------------------------------------------------------------------

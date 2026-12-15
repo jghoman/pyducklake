@@ -346,6 +346,17 @@ for snap in table.snapshots():
     print(snap.snapshot_id, snap.timestamp)
 ```
 
+Rollback restores data, not schema, partitioning or sort order. It is atomic
+and commits one snapshot; none when the target is the catalog's current
+snapshot or the table is empty both now and at the target. Rolling back to an
+older snapshot always rewrites the table, even if it has not changed since.
+Columns are matched by DuckLake column id: renamed columns keep their values,
+widened columns are cast, columns added since are NULL, values of dropped
+columns are not restored, and a nested column whose fields changed is refused.
+A table renamed since the target cannot be rolled back. Rollback cannot be
+used inside a transaction (it raises `DucklakeError`): time travel inside a
+transaction sees that transaction's own uncommitted writes.
+
 See [`examples/time_travel/`](examples/time_travel/) for a full walkthrough.
 
 ### Change Data Capture

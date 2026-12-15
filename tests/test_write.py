@@ -463,6 +463,44 @@ def test_overwrite_keyboard_interrupt_rolls_back(
     assert _connection_in_transaction(real_conn) is False
 
 
+class _FailingUnregister:
+    """Connection proxy whose ``unregister`` raises without unregistering."""
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection, error: BaseException) -> None:
+        self._conn = conn
+        self._error = error
+
+    def unregister(self, name: str) -> duckdb.DuckDBPyConnection:
+        raise self._error
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+def test_overwrite_unregister_failure_keeps_insert_error(
+    catalog: Catalog, table: Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table.append(_make_arrow_table([1], ["alice"], [10]))
+    before = _rows(table)
+    real_conn = catalog.connection
+    monkeypatch.setattr(catalog, "_conn", _FailingUnregister(real_conn, duckdb.ConnectionException("injected")))
+    null_id = pa.table(
+        {
+            "id": pa.array([None], type=pa.int32()),
+            "name": pa.array(["bob"], type=pa.string()),
+            "value": pa.array([20], type=pa.int32()),
+        }
+    )
+
+    with pytest.raises(duckdb.ConstraintException) as excinfo:
+        table.overwrite(null_id)
+
+    monkeypatch.setattr(catalog, "_conn", real_conn)
+    assert any("Unregistering the source view also failed" in note for note in excinfo.value.__notes__)
+    assert _rows(table) == before
+    assert _connection_in_transaction(real_conn) is False
+
+
 @pytest.mark.parametrize("layout", ["sorted", "partitioned"])
 def test_overwrite_failed_insert_on_sorted_or_partitioned_table(table: Table, layout: str) -> None:
     if layout == "sorted":

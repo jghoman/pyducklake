@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import FrameType
 from typing import Any, cast
 
 import duckdb
@@ -654,11 +656,11 @@ def test_join_or_begin_unknown_state_after_failed_commit_still_rolls_back(catalo
     assert _ids(table) == [1]
 
 
-def test_join_or_begin_unknown_state_after_rollback_retry_is_noted_as_open(catalog: Catalog) -> None:
+def test_join_or_begin_successful_rollback_retry_skips_final_state_check(catalog: Catalog) -> None:
     real = catalog.connection
     commit_error = duckdb.TransactionException("injected COMMIT failure")
     check_error = duckdb.ConnectionException("injected state-check failure")
-    # Entry check and first recovery check pass; the final check fails.
+    # Entry check and first recovery check pass; a further check would fail.
     conn = _injected(
         real,
         {"COMMIT": [(commit_error, False)], _STATE_CHECK: [None, None, None, None, (check_error, False)]},
@@ -669,9 +671,82 @@ def test_join_or_begin_unknown_state_after_rollback_retry_is_noted_as_open(catal
             pass
 
     assert excinfo.value is commit_error
-    assert any("Checking the transaction state failed" in note for note in commit_error.__notes__)
-    assert any("still has an open transaction" in note for note in commit_error.__notes__)
+    assert getattr(commit_error, "__notes__", []) == []
     assert _connection_in_transaction(real) is False
+
+
+def test_join_or_begin_unknown_state_after_failed_rollback_retry_is_noted(catalog: Catalog) -> None:
+    real = catalog.connection
+    commit_error = duckdb.TransactionException("injected COMMIT failure")
+    rollback_error = duckdb.TransactionException("injected ROLLBACK failure")
+    check_error = duckdb.ConnectionException("injected state-check failure")
+    conn = _injected(
+        real,
+        {
+            "COMMIT": [(commit_error, False)],
+            "ROLLBACK": [(rollback_error, False)],
+            _STATE_CHECK: [None, None, None, None, (check_error, False)],
+        },
+    )
+
+    with pytest.raises(duckdb.TransactionException) as excinfo:
+        with join_or_begin_transaction(conn):
+            pass
+
+    assert excinfo.value is commit_error
+    assert any("Retrying ROLLBACK failed" in note for note in commit_error.__notes__)
+    assert any("transaction state is unknown" in note for note in commit_error.__notes__)
+    assert not any("still has an open transaction" in note for note in commit_error.__notes__)
+    assert _connection_in_transaction(real) is True
+    real.execute("ROLLBACK")
+
+
+def test_join_or_begin_rollback_retry_that_raises_but_closes_adds_no_open_note(catalog: Catalog) -> None:
+    real = catalog.connection
+    commit_error = duckdb.TransactionException("injected COMMIT failure")
+    rollback_error = duckdb.TransactionException("injected ROLLBACK failure")
+    conn = _injected(real, {"COMMIT": [(commit_error, False)], "ROLLBACK": [(rollback_error, True)]})
+
+    with pytest.raises(duckdb.TransactionException) as excinfo:
+        with join_or_begin_transaction(conn):
+            pass
+
+    assert excinfo.value is commit_error
+    assert any("Retrying ROLLBACK failed" in note for note in commit_error.__notes__)
+    assert not any("open transaction" in note or "unknown" in note for note in commit_error.__notes__)
+    assert _connection_in_transaction(real) is False
+
+
+def test_join_or_begin_interrupt_after_body_before_commit_rolls_back(catalog: Catalog, table: Table) -> None:
+    """An interrupt delivered once the body has finished, before COMMIT runs, rolls back."""
+    table.append(_make_df([1], ["alice"], [10]))
+    conn = catalog.connection
+    generator_code = cast(Any, join_or_begin_transaction).__wrapped__.__code__
+    interrupt = KeyboardInterrupt()
+    pending = [interrupt]
+
+    def local_trace(frame: FrameType, event: str, arg: object) -> Any:
+        # Raising from a trace function raises in the traced frame: here, at
+        # the first line the generator runs after resuming from the body.
+        if event == "line" and pending:
+            raise pending.pop()
+        return local_trace
+
+    def global_trace(frame: FrameType, event: str, arg: object) -> Any:
+        return local_trace if frame.f_code is generator_code else None
+
+    previous = sys.gettrace()
+    try:
+        with pytest.raises(KeyboardInterrupt) as excinfo:
+            with join_or_begin_transaction(conn):
+                conn.execute(f"DELETE FROM {table.fully_qualified_name}")
+                sys.settrace(global_trace)
+    finally:
+        sys.settrace(previous)
+
+    assert excinfo.value is interrupt
+    assert _connection_in_transaction(conn) is False
+    assert _ids(table) == [1]
 
 
 def test_join_or_begin_interrupted_state_check_still_rolls_back_then_reraises_interrupt(

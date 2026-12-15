@@ -466,8 +466,13 @@ class Table:
                 else:
                     conn.execute(f"DELETE FROM {fqn}")
                 conn.execute(insert_sql)
-        finally:
-            conn.unregister("_pyducklake_tmp_overwrite")
+        except BaseException as exc:
+            try:
+                conn.unregister("_pyducklake_tmp_overwrite")
+            except Exception as unregister_exc:
+                exc.add_note(f"Unregistering the source view also failed: {unregister_exc!r}")
+            raise
+        conn.unregister("_pyducklake_tmp_overwrite")
 
     # -- Delete ----------------------------------------------------------------
 

@@ -59,16 +59,20 @@ def join_or_begin_transaction(conn: duckdb.DuckDBPyConnection) -> Iterator[None]
     raw ``BEGIN``), the body joins it: nothing is begun, committed or rolled
     back here, and atomicity is the caller's.  If the body raises, the caller
     must roll its transaction back, not commit it: whether DuckDB has aborted
-    the transaction depends on the error, and a commit would keep whatever
-    statements succeeded.  A note saying so is added to the exception.
+    the transaction depends on the error.  If it has not, a commit keeps
+    whatever statements succeeded; if it has, ``COMMIT`` returns without error
+    and keeps none of the transaction's writes.  A note saying to roll back is
+    added to the exception.
 
     Otherwise the body runs in a new transaction that is committed when the
     body completes and rolled back when it raises; the body's exception is
     re-raised.  A failed ``BEGIN`` or ``COMMIT`` raises from here.  After any
     of these failures, if a transaction may still be open on ``conn``, one more
     ``ROLLBACK`` is tried, so later statements do not silently join a stale
-    transaction.  Cleanup never replaces the original error; see
-    :func:`_close_stale_transaction`.
+    transaction.  A cleanup failure is added to the original error as a
+    note.  The one exception: an interrupt (such as ``KeyboardInterrupt``)
+    during cleanup of an ordinary error is raised instead, with the original
+    error as its context; see :func:`_close_stale_transaction`.
     """
     if _connection_in_transaction(conn):
         try:

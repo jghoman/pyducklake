@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import pyarrow as pa
@@ -206,15 +207,130 @@ def test_expire_snapshots_dry_run(runner: CliRunner, meta_db: str, data_dir: str
     assert "snapshot" in result.output.lower()
 
 
-def test_checkpoint_command(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:
-    """Checkpoint runs without error."""
+def _setup_checkpoint_catalog(meta_db: str, data_dir: str, schema: Schema) -> Path:
+    """Table with inlined rows (only a full checkpoint flushes them) plus a 30-day-old orphan."""
     cat = _create_catalog(meta_db, data_dir)
-    cat.create_table("users", simple_schema)
+    tbl = cat.create_table("users", schema)
+    tbl.append(pa.table({"id": pa.array([1, 2], type=pa.int32()), "name": pa.array(["a", "b"])}))
     cat.close()
+    orphan = Path(data_dir) / "orphan.parquet"
+    orphan.write_bytes(b"not referenced by the catalog")
+    mtime = time.time() - 30 * 86400
+    os.utime(orphan, (mtime, mtime))
+    return orphan
+
+
+def _checkpoint_state(meta_db: str, data_dir: str) -> tuple[int, list[tuple[object, ...]]]:
+    """(data file count, rows read from the data) for the users table."""
+    cat = _create_catalog(meta_db, data_dir)
+    try:
+        tbl = cat.load_table("users")
+        result = tbl.scan().to_arrow()
+        rows = sorted(zip(result.column("id").to_pylist(), result.column("name").to_pylist(), strict=True), key=repr)
+        return tbl.inspect().files().num_rows, rows
+    finally:
+        cat.close()
+
+
+def test_checkpoint_command_with_yes(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:
+    """--yes runs the full pass: flushes inlined data and deletes old orphans."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert "Checkpoint complete." in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (1, [(1, "a"), (2, "b")])
+    assert not orphan.exists()
+
+
+def test_checkpoint_command_without_yes_noninteractive_aborts(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema
+) -> None:
+    """No --yes and no input on stdin: usage error, nothing changed."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
 
     result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"])
+    assert result.exit_code == 2
+    assert "stdin is not a terminal" in result.output
+    assert "Checkpoint complete." not in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (0, [(1, "a"), (2, "b")])
+    assert orphan.exists()
+
+
+@pytest.mark.parametrize("answer", ["y\n", "yes\n"])
+def test_checkpoint_command_without_yes_redirected_affirmative_refused(
+    runner: CliRunner,
+    meta_db: str,
+    data_dir: str,
+    simple_schema: Schema,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+) -> None:
+    """An affirmative answer piped into non-TTY stdin is not a confirmation: usage error before the catalog opens."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+
+    def _no_open(ctx: object) -> object:
+        raise AssertionError("catalog opened before the non-TTY check")
+
+    with monkeypatch.context() as m:
+        m.setattr("pyducklake.cli._open_catalog", _no_open)
+        result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"], input=answer)
+    assert result.exit_code == 2, result.output
+    assert "Error: Refusing to run checkpoint without --yes: stdin is not a terminal" in result.output
+    assert "Continue?" not in result.output
+    assert "Checkpoint complete." not in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (0, [(1, "a"), (2, "b")])
+    assert orphan.exists()
+
+
+def _simulate_tty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CliRunner's stdin is never a TTY; pretend it is to exercise the interactive prompt."""
+    monkeypatch.setattr("pyducklake.cli._stdin_is_tty", lambda: True)
+
+
+def test_checkpoint_command_prompt_declined(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Answering "n" at the prompt on a terminal aborts without changes."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+    _simulate_tty(monkeypatch)
+
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"], input="n\n")
+    assert result.exit_code != 0
+    assert "permanently delete" in result.output
+    assert "Checkpoint complete." not in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (0, [(1, "a"), (2, "b")])
+    assert orphan.exists()
+
+
+def test_checkpoint_command_prompt_accepted(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Answering "y" at the prompt on a terminal runs the pass."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+    _simulate_tty(monkeypatch)
+
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "Checkpoint complete." in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (1, [(1, "a"), (2, "b")])
+    assert not orphan.exists()
+
+
+def test_checkpoint_command_help_describes_destructive_pass(runner: CliRunner) -> None:
+    result = runner.invoke(cli, ["--uri", "dummy", "checkpoint", "--help"])
     assert result.exit_code == 0
-    assert "Checkpoint complete" in result.output
+    text = " ".join(result.output.split())
+    assert "whole catalog" in text
+    assert "permanently deletes" in text
+    assert ".parquet" in text
+    assert "compact" in text
+    assert "--yes" in text
 
 
 def test_spec_command(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:

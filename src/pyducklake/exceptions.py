@@ -10,6 +10,7 @@ __all__ = [
     "NamespaceAlreadyExistsError",
     "NamespaceNotEmptyError",
     "CommitFailedError",
+    "TransactionAlreadyActiveError",
     "NoSuchViewError",
     "ViewAlreadyExistsError",
 ]
@@ -41,6 +42,10 @@ class NamespaceNotEmptyError(DucklakeError):
 
 class CommitFailedError(DucklakeError):
     """Raised when a commit operation fails."""
+
+
+class TransactionAlreadyActiveError(DucklakeError):
+    """Raised when beginning a transaction while one is already open on the connection."""
 
 
 class NoSuchViewError(DucklakeError):

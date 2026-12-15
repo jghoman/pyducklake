@@ -128,6 +128,7 @@ from pyducklake.exceptions import (
     NoSuchTableError,
     NoSuchViewError,
     TableAlreadyExistsError,
+    TransactionAlreadyActiveError,
     ViewAlreadyExistsError,
 )
 from pyducklake.expressions import (
@@ -261,6 +262,7 @@ __all__ = [
     "View",
     "ViewAlreadyExistsError",
     "Transaction",
+    "TransactionAlreadyActiveError",
     "UpdateSchema",
     "UpdateSortOrder",
     "UpdateSpec",

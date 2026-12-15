@@ -286,6 +286,36 @@ class TestTimeTravel:
 
 
 # ---------------------------------------------------------------------------
+# Property: to_arrow_dataset() is pinned at call time and re-scannable
+# ---------------------------------------------------------------------------
+
+
+class TestArrowDatasetSnapshot:
+    @given(data=st.data())
+    @settings(max_examples=15)
+    def test_dataset_matches_scan_and_ignores_later_writes(self, data: st.DataObject) -> None:
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+        df1 = data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=0, max_rows=30))
+        table.append(df1)
+        threshold = data.draw(st.integers(min_value=-(2**31), max_value=2**31 - 1))
+        scan = table.scan().filter(GreaterThan("value", threshold))
+        expected = scan.to_arrow().sort_by("id")
+
+        dataset = scan.to_arrow_dataset()
+        full = table.to_arrow_dataset()
+
+        df2 = data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=1, max_rows=30))
+        table.append(df2)
+        table.delete(AlwaysTrue())
+
+        for _ in range(2):
+            assert dataset.count_rows() == expected.num_rows
+            assert dataset.to_table().sort_by("id").equals(expected)
+            assert full.count_rows() == df1.num_rows
+
+
+# ---------------------------------------------------------------------------
 # Property: schema evolution — add column preserves data
 # ---------------------------------------------------------------------------
 

@@ -123,11 +123,11 @@ pyducklake follows pyiceberg's API patterns where they make sense, but takes adv
 | **Table maintenance** | Compact, expire snapshots, rewrite files, cleanup, checkpoint | Expire snapshots (limited) |
 | **Views** | Full CRUD + scannable `View` class | Not implemented |
 | **Metadata compaction** | Not needed (SQL database) | Not implemented (long-standing request) |
-| **Memory management** | DuckDB handles spilling to disk | Can OOM on large scans |
+| **Memory management** | DuckDB can spill joins, aggregations and sorts to disk within its memory limit; a plain scan has nothing to spill, and Arrow results handed to Python are outside that limit. `to_arrow()`, `to_pandas()`, `to_polars()`, `to_ray()` and `to_arrow_dataset()` hold the full result in memory; `to_arrow_batch_reader()` returns it in batches | Can OOM on large scans |
 | **Concurrency** | Serializable isolation via database transactions | Optimistic concurrency (no retry) |
 | **External file registration** | `add_files()` with `allow_missing`/`ignore_extra_columns` | `add_files()` |
 | **Inspect API** | Snapshots, files, history, partitions | Snapshots, files, manifests, entries, refs, partitions |
-| **PyArrow Dataset interface** | `table.to_arrow_dataset()` | Not implemented (long-standing request) |
+| **PyArrow Dataset interface** | `table.to_arrow_dataset()` (in-memory) | Not implemented (long-standing request) |
 | **CLI** | 13 commands with text/JSON output | Full CLI |
 | **Zero-infrastructure quickstart** | Yes (DuckDB file) | Requires catalog service |
 | **Package size** | ~3 deps (duckdb, pyarrow, click) | ~200MB with PyArrow + optional deps |
@@ -227,15 +227,19 @@ scan.to_arrow()                # pyarrow.Table
 scan.to_pandas()               # pandas.DataFrame
 scan.to_polars()               # polars.DataFrame
 scan.to_duckdb()               # duckdb.DuckDBPyRelation
-scan.to_arrow_batch_reader()   # pa.RecordBatchReader (streaming)
-scan.to_arrow_dataset()        # pyarrow.dataset.Dataset (engine interop)
+scan.to_arrow_batch_reader()   # pa.RecordBatchReader (batches, single pass)
+scan.to_arrow_dataset()        # pyarrow.dataset.Dataset (in memory, engine interop)
 scan.count()                   # int
 
 # Filtering, projection, limit
 table.scan("price > 10.0").select("name", "price").with_limit(100).to_arrow()
 ```
 
-The `to_arrow_dataset()` method returns a standard PyArrow Dataset, enabling interop with DuckDB, Polars, DataFusion, Dask, and any other engine that consumes the PyArrow dataset API.
+The `to_arrow_dataset()` method returns a standard PyArrow Dataset, enabling interop with DuckDB, Polars, DataFusion, Dask, and any other engine that consumes the PyArrow dataset API. The dataset is built from the full scan result, read into memory when the method is called: it can be scanned repeatedly and is unaffected by later writes, but memory use is proportional to the result size.
+
+For results that do not fit in memory, use `to_arrow_batch_reader(batch_size=...)`. It returns the result in batches and does not hold the whole result at once; peak memory depends on the batch size and on the platform's allocator. On macOS, large batches of long strings can leave process memory high, and a smaller `batch_size` (e.g. 122880) avoids it. The reader is single-pass and runs on the catalog's DuckDB connection: any other statement on that connection (through the catalog or its tables) before the reader is exhausted ends the stream early, with no error, so consume it fully first.
+
+For a lazy, re-scannable source, `scan.to_duckdb()` returns a DuckDB relation that re-executes on each consumption and can be passed to anything that accepts an Arrow PyCapsule stream (e.g. `polars.DataFrame(rel)`, `pyarrow.table(rel)`) or queried by DuckDB on the catalog connection. Each execution reads the latest snapshot unless the scan pins one (`with_snapshot()` / `with_timestamp()`), and it has the same connection caveat as the batch reader.
 
 ### Writing Data
 

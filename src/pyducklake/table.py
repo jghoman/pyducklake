@@ -687,12 +687,15 @@ class Table:
         Otherwise, deletes matching rows then inserts.
 
         Atomic: outside a transaction, the DELETE and INSERT run in one
-        transaction of their own (one snapshot), so the table ends with the
-        new contents or, if either fails, as it was; the error is re-raised.
+        transaction of their own (one snapshot; none when nothing is deleted
+        and the source is empty), so the table ends with the new contents or,
+        if either fails, as it was; the error is re-raised.
         One exception: if the COMMIT itself fails against a remote metadata
         backend, whether it took effect can be unknown.  Because the DELETE
         and INSERT commit together, a concurrent writer that commits to the
-        table in between makes overwrite raise a transaction conflict.
+        table in between makes overwrite raise a transaction conflict.  An
+        error from unregistering the source after a successful commit is
+        raised too, with the new contents already saved.
 
         Inside an open transaction (a :class:`Transaction` or a raw
         ``BEGIN``), overwrite joins it and leaves commit and rollback to the

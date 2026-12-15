@@ -295,11 +295,20 @@ def expire_snapshots(
     older_than: str | None,
     dry_run: bool,
 ) -> None:
-    """Expire old snapshots."""
+    """Expire old snapshots. --versions and --older-than are mutually exclusive."""
+    from pyducklake.maintenance import validate_older_than
+
+    if older_than is not None and versions is not None:
+        raise click.UsageError("--older-than and --versions are mutually exclusive; give only one.", ctx)
+    if older_than is not None:
+        try:
+            validate_older_than(older_than)
+        except ValueError as e:
+            raise click.UsageError(str(e), ctx) from e
+
     cat = _open_catalog(ctx)
     try:
         tbl = cat.load_table(_resolve_table_identifier(table))
-        cat_name = cat.name
 
         if dry_run:
             snapshots = tbl.snapshots()
@@ -311,18 +320,7 @@ def expire_snapshots(
                 click.echo(f"Would expire snapshots older than {older_than}.")
             click.echo("Dry run — no changes made.")
         else:
-            from pyducklake.catalog import escape_string_literal
-            from pyducklake.maintenance import validate_older_than
-
-            esc_name = escape_string_literal(cat_name)
-            params: list[str] = [f"'{esc_name}'"]
-            if older_than is not None:
-                validate_older_than(older_than)
-                params.append(f"older_than := '{escape_string_literal(older_than)}'")
-            if versions is not None:
-                params.append(f"versions := [{versions}::UBIGINT]")
-
-            cat.connection.execute(f"CALL ducklake_expire_snapshots({', '.join(params)})")
+            tbl.maintenance().expire_snapshots(older_than=older_than, versions=versions)
             click.echo(f"Expired snapshots for: {table}")
     finally:
         cat.close()

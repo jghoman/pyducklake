@@ -387,6 +387,44 @@ def test_scan_to_arrow_batch_reader_read_all_matches_to_arrow(table_with_data: T
     assert arrow_tbl.equals(reader_tbl)
 
 
+# -- to_arrow_batch_reader batch_size ------------------------------------------
+
+
+@pytest.fixture()
+def int_table(catalog: Catalog) -> Table:
+    schema = Schema(NestedField(field_id=1, name="id", field_type=IntegerType(), required=True))
+    table = catalog.create_table("batch_size_tbl", schema)
+    catalog.connection.execute(f"INSERT INTO {table.fully_qualified_name} SELECT range FROM range(1000005)")
+    return table
+
+
+def test_scan_to_arrow_batch_reader_batch_size_controls_rows(int_table: Table) -> None:
+    reader = int_table.scan("id < 5000").to_arrow_batch_reader(batch_size=1000)
+    sizes = [b.num_rows for b in reader]
+    assert sum(sizes) == 5000
+    assert len(sizes) == 5
+    assert all(size == 1000 for size in sizes)
+
+
+def test_scan_to_arrow_batch_reader_default_batch_size_unchanged(int_table: Table) -> None:
+    sizes = [b.num_rows for b in int_table.scan().to_arrow_batch_reader()]
+    assert sizes == [1_000_000, 5]
+    explicit_none = [b.num_rows for b in int_table.scan().to_arrow_batch_reader(batch_size=None)]
+    assert explicit_none == sizes
+
+
+@pytest.mark.parametrize("bad", [0, -1])
+def test_scan_to_arrow_batch_reader_rejects_non_positive_batch_size(table_with_data: Table, bad: int) -> None:
+    with pytest.raises(ValueError, match="batch_size"):
+        table_with_data.scan().to_arrow_batch_reader(batch_size=bad)
+
+
+@pytest.mark.parametrize("bad", [True, False, 1.5, "10"])
+def test_scan_to_arrow_batch_reader_rejects_non_int_batch_size(table_with_data: Table, bad: object) -> None:
+    with pytest.raises(TypeError, match="batch_size"):
+        table_with_data.scan().to_arrow_batch_reader(batch_size=bad)  # type: ignore[arg-type]
+
+
 # -- Phase 2: time travel combined with filter/select -------------------------
 
 

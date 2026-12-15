@@ -572,7 +572,10 @@ class Table:
         return PartitionSpec(*fields)
 
     def update_spec(self) -> UpdateSpec:
-        """Begin partition spec evolution. Returns an UpdateSpec builder."""
+        """Begin partition spec evolution. Returns an UpdateSpec builder.
+
+        The builder's fields replace the current spec on commit.
+        """
         from pyducklake.partitioning import UpdateSpec
 
         return UpdateSpec(self)
@@ -641,7 +644,10 @@ class Table:
         return SortOrder(fields=tuple(fields))
 
     def update_sort_order(self) -> UpdateSortOrder:
-        """Begin sort order evolution. Returns an UpdateSortOrder builder."""
+        """Begin sort order evolution. Returns an UpdateSortOrder builder.
+
+        The builder's fields replace the current sort order on commit.
+        """
         from pyducklake.sorting import UpdateSortOrder
 
         return UpdateSortOrder(self)

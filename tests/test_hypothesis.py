@@ -262,6 +262,77 @@ class TestUpsertInvariants:
 
 
 # ---------------------------------------------------------------------------
+# Property: CDC update pairs replay the update history
+# ---------------------------------------------------------------------------
+
+
+class TestCdcUpdatePairs:
+    @given(data=st.data())
+    @settings(max_examples=25, deadline=None)
+    def test_update_pairs_replay_model(self, data: st.DataObject) -> None:
+        """Applying each (old, new) pair in order reproduces every intermediate and the final state."""
+        cat, _ = _fresh_catalog()
+        if data.draw(st.booleans(), label="parquet"):
+            cat.set_option("data_inlining_row_limit", "0")
+        table = cat.create_table("t", _TEST_SCHEMA)
+        n_rows = data.draw(st.integers(min_value=1, max_value=5), label="n_rows")
+        model: dict[int, tuple[str, int]] = {i: (f"n{i}", i) for i in range(n_rows)}
+        table.append(
+            pa.table(
+                {
+                    "id": pa.array(list(model), type=pa.int32()),
+                    "name": pa.array([v[0] for v in model.values()], type=pa.string()),
+                    "value": pa.array([v[1] for v in model.values()], type=pa.int32()),
+                }
+            )
+        )
+        start = table.current_snapshot()
+        assert start is not None
+
+        expected_pairs: list[tuple[int, tuple[str, int], tuple[str, int]]] = []
+        n_ops = data.draw(st.integers(min_value=1, max_value=6), label="n_ops")
+        for op in range(n_ops):
+            ids = data.draw(
+                st.lists(st.integers(min_value=0, max_value=n_rows - 1), min_size=1, max_size=n_rows, unique=True),
+                label=f"ids_{op}",
+            )
+            new_values = data.draw(
+                st.lists(st.integers(min_value=0, max_value=3), min_size=len(ids), max_size=len(ids)),
+                label=f"values_{op}",
+            )
+            for i, v in sorted(zip(ids, new_values, strict=True)):
+                new = (f"op{op}", v)
+                expected_pairs.append((i, model[i], new))
+                model[i] = new
+            table.upsert(
+                pa.table(
+                    {
+                        "id": pa.array(ids, type=pa.int32()),
+                        "name": pa.array([f"op{op}"] * len(ids), type=pa.string()),
+                        "value": pa.array(new_values, type=pa.int32()),
+                    }
+                ),
+                join_cols=["id"],
+            )
+
+        pairs = table.table_changes(start.snapshot_id + 1).updates()
+
+        # Rows were appended in id order, so rowid order equals id order within each snapshot.
+        assert [(new["id"], (old["name"], old["value"]), (new["name"], new["value"])) for old, new in pairs] == (
+            expected_pairs
+        )
+        replay: dict[int, tuple[str, int]] = {i: (f"n{i}", i) for i in range(n_rows)}
+        for old, new in pairs:
+            assert old["id"] == new["id"]
+            assert (old["snapshot_id"], old["rowid"]) == (new["snapshot_id"], new["rowid"])
+            assert replay[old["id"]] == (old["name"], old["value"])
+            replay[new["id"]] = (new["name"], new["value"])
+        assert replay == model
+        final = table.scan().to_arrow()
+        assert {r["id"]: (r["name"], r["value"]) for r in final.to_pylist()} == model
+
+
+# ---------------------------------------------------------------------------
 # Property: time travel returns old data
 # ---------------------------------------------------------------------------
 

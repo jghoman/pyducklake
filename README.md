@@ -378,14 +378,20 @@ changes.update_preimages()  # pre-update row state
 changes.update_postimages() # post-update row state
 changes.summary()           # {"insert": 5, "delete": 2, ...}
 
-# Correlate update pre/post images by row ID
+# One (old, new) pair per update, ordered by snapshot_id, then rowid.
+# A row updated in three snapshots yields three pairs. Only complete pairs
+# are returned: with the filter above, an update that changes status keeps
+# only one image, so it is left out here and stays in update_preimages() or
+# update_postimages().
 for old_row, new_row in changes.updates():
-    print(f"Changed {old_row['name']} -> {new_row['name']}")
+    print(f"Row {new_row['id']}: {old_row['status']} -> {new_row['status']}")
 
 # Convenience methods for insert-only or delete-only queries
 inserted = table.table_insertions(start_snapshot=2)
 deleted = table.table_deletions(start_snapshot=2)
 ```
+
+`updates()` and DuckLake maintenance: after inlined data is flushed (`ducklake_flush_inlined_data`, `CHECKPOINT`) or files are compacted (`ducklake_merge_adjacent_files`), DuckLake's change feed can misreport earlier updates. When it reports more than one image for a row in one snapshot, `updates()` raises `ValueError`; narrow the range to exclude that snapshot or read the raw changes with `to_arrow()`. Other misreports keep one pre- and one post-image per row and cannot be detected: a pair whose two images are identical in place of the real change, an update reported as a delete plus an insert (missing from `updates()`), and, for a range starting after the maintenance, a delete from a snapshot outside the range. `ducklake_rewrite_data_files` also reports a pair with identical images for every row it moves. A consumer that needs every change across maintenance operations must read all change types from `to_arrow()`.
 
 See [`examples/time_travel/`](examples/time_travel/) and [`examples/table_replication/`](examples/table_replication/) for CDC examples.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import string
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 import duckdb
 import pyarrow as pa
 
+from pyducklake.exceptions import NoSuchTableError
 from pyducklake.expressions import AlwaysFalse, AlwaysTrue, BooleanExpression, format_timestamp_literal
 from pyducklake.partitioning import PartitionSpec
 from pyducklake.schema import Schema
@@ -27,6 +29,14 @@ if TYPE_CHECKING:
     from pyducklake.scan import DataScan
     from pyducklake.schema_evolution import UpdateSchema
     from pyducklake.sorting import UpdateSortOrder
+
+
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def _fold_identifier_case(name: str) -> str:
+    """Fold case the way DuckDB compares identifiers: ASCII letters only, so "É" and "é" stay distinct."""
+    return name.translate(_ASCII_LOWER)
 
 
 @runtime_checkable
@@ -477,30 +487,48 @@ class Table:
         PyCapsule interface (``__arrow_c_stream__``).
 
         Uses DuckDB's MERGE statement.
+
+        Source columns and ``join_cols`` are matched to table columns by name,
+        ignoring ASCII case as DuckDB identifiers do, so column order does not
+        matter. The source must have exactly the table's columns: a missing or
+        extra column, or an empty, unknown or duplicate join column, raises
+        ``ValueError`` before anything is written.
         """
+        from pyducklake.catalog import quote_identifier
+
         arrow_table = self._to_arrow_table(df)
         conn = self._catalog.connection
         fqn = self.fully_qualified_name
-        join_col_set = set(join_cols)
+
+        source_cols: list[str] = list(arrow_table.schema.names)
+        source_to_table, key_cols = self._resolve_upsert_columns(source_cols, join_cols)
+        table_to_source = {t: s for s, t in source_to_table.items()}
+        key_set = set(key_cols)
 
         # Count rows before to determine updated vs inserted
         count_before = self.scan().count()
 
         conn.register("_pyducklake_tmp_upsert", arrow_table)
         try:
-            on_clause = " AND ".join(f'target."{col}" = source."{col}"' for col in join_cols)
+            on_clause = " AND ".join(
+                f"target.{quote_identifier(col)} = source.{quote_identifier(table_to_source[col])}" for col in key_cols
+            )
 
-            all_cols = [field.name for field in arrow_table.schema]  # pyright: ignore[reportUnknownVariableType]
-            non_join_cols = [c for c in all_cols if c not in join_col_set]
+            update_set = ", ".join(
+                f"{quote_identifier(t)} = source.{quote_identifier(s)}"
+                for s, t in source_to_table.items()
+                if t not in key_set
+            )
 
-            update_set = ", ".join(f'"{col}" = source."{col}"' for col in non_join_cols)
-
-            insert_cols = ", ".join(f'source."{col}"' for col in all_cols)
+            # Explicit target column list: without it DuckDB maps INSERT values
+            # onto the table positionally (#114).
+            target_list = ", ".join(quote_identifier(t) for t in source_to_table.values())
+            insert_values = ", ".join(f"source.{quote_identifier(s)}" for s in source_to_table)
 
             merge_sql = f"MERGE INTO {fqn} AS target USING _pyducklake_tmp_upsert AS source ON {on_clause}"
             if update_set:
                 merge_sql += f" WHEN MATCHED THEN UPDATE SET {update_set}"
-            merge_sql += f" WHEN NOT MATCHED THEN INSERT VALUES ({insert_cols})"
+            merge_sql += f" WHEN NOT MATCHED THEN INSERT ({target_list}) VALUES ({insert_values})"
 
             conn.execute(merge_sql)
         finally:
@@ -511,6 +539,73 @@ class Table:
         rows_updated = arrow_table.num_rows - rows_inserted
 
         return UpsertResult(rows_updated=rows_updated, rows_inserted=rows_inserted)
+
+    def _resolve_upsert_columns(
+        self, source_cols: list[str], join_cols: tuple[str, ...] | list[str]
+    ) -> tuple[dict[str, str], list[str]]:
+        """Match source and join columns to the table's current columns.
+
+        Returns the source-to-table column name mapping, in table column order,
+        and the join columns spelled as in the table. Raises ValueError unless
+        the source has exactly the table's columns and join_cols is a non-empty
+        list of distinct table columns.
+        """
+        fqn = self.fully_qualified_name
+        if not join_cols:
+            raise ValueError("join_cols must not be empty")
+
+        source_by_key: dict[str, str] = {}
+        duplicates: list[str] = []
+        for col in source_cols:
+            key = _fold_identifier_case(col)
+            if key in source_by_key:
+                duplicates.append(col)
+            else:
+                source_by_key[key] = col
+        if duplicates:
+            raise ValueError(f"upsert source has duplicate columns (ignoring ASCII case): {duplicates}")
+
+        table_cols = self._live_column_names()
+        table_by_key = {_fold_identifier_case(col): col for col in table_cols}
+        missing = [col for col in table_cols if _fold_identifier_case(col) not in source_by_key]
+        extra = [col for col in source_cols if _fold_identifier_case(col) not in table_by_key]
+        if missing or extra:
+            raise ValueError(
+                f"upsert source columns must match the columns of {fqn}: "
+                f"missing from source: {missing}; not in table: {extra}"
+            )
+
+        unknown_keys = [col for col in join_cols if _fold_identifier_case(col) not in table_by_key]
+        if unknown_keys:
+            raise ValueError(f"join_cols not in table {fqn}: {unknown_keys}")
+        key_cols: list[str] = []
+        duplicate_keys: list[str] = []
+        for col in join_cols:
+            table_col = table_by_key[_fold_identifier_case(col)]
+            if table_col in key_cols:
+                duplicate_keys.append(col)
+            else:
+                key_cols.append(table_col)
+        if duplicate_keys:
+            raise ValueError(f"duplicate join_cols (ignoring ASCII case): {duplicate_keys}")
+
+        source_to_table = {source_by_key[_fold_identifier_case(col)]: col for col in table_cols}
+        return source_to_table, key_cols
+
+    def _live_column_names(self) -> list[str]:
+        """Current column names in table order, read from the catalog rather than the cached schema.
+
+        Raises NoSuchTableError if the table no longer exists under this name.
+        """
+        rows: list[tuple[str]] = self._catalog.connection.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_catalog = ? AND table_schema = ? AND table_name = ? "
+            "ORDER BY ordinal_position",
+            [self._catalog.name, self.namespace, self.name],
+        ).fetchall()
+        if not rows:
+            raise NoSuchTableError(f"Table does not exist: {self.namespace}.{self.name}")
+        return [row[0] for row in rows]
 
     # -- Partitioning ----------------------------------------------------------
 

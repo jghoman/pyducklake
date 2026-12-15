@@ -260,6 +260,46 @@ class TestUpsertInvariants:
         expected_total = len(set(seed_ids) | set(upsert_ids))
         assert table.scan().count() == expected_total
 
+    @given(data=st.data())
+    @settings(max_examples=20, deadline=None)
+    def test_upsert_independent_of_source_column_order(self, data: st.DataObject) -> None:
+        """Upserting any column permutation of the source yields the same rows (#114)."""
+        string_cols = ["a", "b", "c"]
+        schema = Schema(
+            NestedField(field_id=1, name="id", field_type=IntegerType(), required=True),
+            *(NestedField(field_id=i + 2, name=n, field_type=StringType()) for i, n in enumerate(string_cols)),
+        )
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", schema)
+
+        n_seed = data.draw(st.integers(min_value=1, max_value=10))
+        seed_ids = _unique_ids(data, n_seed)
+        expected: dict[int, dict[str, object]] = {
+            i: {"id": i, **{c: f"seed-{c}-{i}" for c in string_cols}} for i in seed_ids
+        }
+        table.append(pa.Table.from_pylist(list(expected.values()), schema=schema.as_arrow()))
+
+        # At least one key matches a seeded row, so the UPDATE leg always runs;
+        # new keys exercise the INSERT leg.
+        updated_ids = data.draw(st.lists(st.sampled_from(seed_ids), min_size=1, max_size=n_seed, unique=True))
+        inserted_ids = data.draw(
+            st.lists(
+                st.integers(min_value=-(2**31), max_value=2**31 - 1).filter(lambda i: i not in expected),
+                max_size=10,
+                unique=True,
+            )
+        )
+        upsert_rows = [{"id": i, **{c: f"new-{c}-{i}" for c in string_cols}} for i in updated_ids + inserted_ids]
+        columns = ["id", *string_cols]
+        order = data.draw(st.permutations(columns).filter(lambda p: list(p) != columns))
+        src = pa.Table.from_pylist(upsert_rows, schema=schema.as_arrow()).select(order)
+
+        table.upsert(src, join_cols=["id"])
+
+        expected.update({r["id"]: r for r in upsert_rows})  # type: ignore[misc]
+        actual = {r["id"]: r for r in table.scan().to_arrow().to_pylist()}
+        assert actual == expected
+
 
 # ---------------------------------------------------------------------------
 # Property: time travel returns old data

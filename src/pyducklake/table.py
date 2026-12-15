@@ -78,6 +78,18 @@ def _rollback_snapshot_id(value: object) -> int:
         raise TypeError(f"snapshot_id must be an integer, not {type(value).__name__}") from None
 
 
+@dataclass(frozen=True)
+class _CdcSnapshotBounds:
+    start: int
+    end: int | None
+
+
+@dataclass(frozen=True)
+class _CdcTimeBounds:
+    start: datetime
+    end: datetime | None
+
+
 def _is_numpy_bool(value: object) -> bool:
     """Whether ``value`` is a numpy bool scalar, detected without importing numpy.
 
@@ -689,8 +701,13 @@ class Table:
                 else:
                     conn.execute(f"DELETE FROM {fqn}")
                 conn.execute(insert_sql)
-        finally:
-            conn.unregister("_pyducklake_tmp_overwrite")
+        except BaseException as exc:
+            try:
+                conn.unregister("_pyducklake_tmp_overwrite")
+            except Exception as unregister_exc:
+                exc.add_note(f"Unregistering the source view also failed: {unregister_exc!r}")
+            raise
+        conn.unregister("_pyducklake_tmp_overwrite")
 
     # -- Delete ----------------------------------------------------------------
 
@@ -1122,15 +1139,59 @@ class Table:
         )
 
     @staticmethod
+    def _cdc_snapshot_id(name: str, value: object) -> int | None:
+        """Convert an integer-like snapshot id to a plain ``int``.
+
+        The result is interpolated into the CDC SQL, so it must be an exact ``int``:
+        an ``int`` subclass could override ``__format__`` and control the SQL text.
+        """
+        if value is None:
+            return None
+        if isinstance(value, bool) or _is_numpy_bool(value) or not isinstance(value, SupportsIndex):
+            raise TypeError(f"{name} must be an int snapshot id, got {type(value).__name__}")
+        try:
+            return int(operator.index(value))
+        except TypeError:  # e.g. an __index__ that refuses
+            raise TypeError(f"{name} must be an int snapshot id, got {type(value).__name__}") from None
+
+    @staticmethod
+    def _cdc_timestamp(name: str, value: object) -> datetime | None:
+        """Rebuild a datetime as an exact ``datetime``.
+
+        The result is rendered into the CDC SQL, so a subclass must not reach it:
+        an overridden ``isoformat`` could control the SQL text.
+        """
+        if value is None:
+            return None
+        if not isinstance(value, datetime):
+            raise TypeError(f"{name} must be a datetime, got {type(value).__name__}")
+        return datetime(
+            value.year,
+            value.month,
+            value.day,
+            value.hour,
+            value.minute,
+            value.second,
+            value.microsecond,
+            value.tzinfo,
+            fold=value.fold,
+        )
+
+    @staticmethod
     def _validate_cdc_bounds(
         start_snapshot: int | None,
         end_snapshot: int | None,
         start_time: datetime | None,
         end_time: datetime | None,
-    ) -> None:
-        """Validate CDC bound arguments."""
-        has_snapshot = start_snapshot is not None or end_snapshot is not None
-        has_time = start_time is not None or end_time is not None
+    ) -> _CdcSnapshotBounds | _CdcTimeBounds:
+        """Validate CDC bound arguments and return them converted for the SQL builder."""
+        snap_start = Table._cdc_snapshot_id("start_snapshot", start_snapshot)
+        snap_end = Table._cdc_snapshot_id("end_snapshot", end_snapshot)
+        time_start = Table._cdc_timestamp("start_time", start_time)
+        time_end = Table._cdc_timestamp("end_time", end_time)
+
+        has_snapshot = snap_start is not None or snap_end is not None
+        has_time = time_start is not None or time_end is not None
 
         if has_snapshot and has_time:
             raise ValueError(
@@ -1141,11 +1202,14 @@ class Table:
         if not has_snapshot and not has_time:
             raise ValueError("Must provide either (start_snapshot, end_snapshot) or (start_time, end_time).")
 
-        if has_snapshot and start_snapshot is None:
-            raise ValueError("start_snapshot is required when using snapshot bounds.")
-
-        if has_time and start_time is None:
-            raise ValueError("start_time is required when using timestamp bounds.")
+        if has_time:
+            if time_start is None:
+                raise ValueError("start_time is required when using timestamp bounds.")
+            return _CdcTimeBounds(time_start, time_end)
+        else:
+            if snap_start is None:
+                raise ValueError("start_snapshot is required when using snapshot bounds.")
+            return _CdcSnapshotBounds(snap_start, snap_end)
 
     def _cdc_query(
         self,
@@ -1160,29 +1224,28 @@ class Table:
         meta_cols: tuple[str, ...] = (),
     ) -> pa.Table:
         """Execute a CDC function and return the result as an Arrow table."""
-        self._validate_cdc_bounds(start_snapshot, end_snapshot, start_time, end_time)
+        bounds = self._validate_cdc_bounds(start_snapshot, end_snapshot, start_time, end_time)
 
         catalog_name = self._catalog.name
         namespace = self._identifier[0]
         table_name = self._identifier[1]
 
         # Build bound arguments
-        if start_time is not None:
+        if isinstance(bounds, _CdcTimeBounds):
             # DuckLake takes TIMESTAMPTZ bounds. Casting to TIMESTAMP first drops the offset.
-            start_arg = f"{format_timestamp_literal(start_time)}::TIMESTAMPTZ"
-            if end_time is not None:
-                end_arg = f"{format_timestamp_literal(end_time)}::TIMESTAMPTZ"
+            start_arg = f"{format_timestamp_literal(bounds.start)}::TIMESTAMPTZ"
+            if bounds.end is not None:
+                end_arg = f"{format_timestamp_literal(bounds.end)}::TIMESTAMPTZ"
             else:
                 # ducklake_table_changes binds bare CURRENT_TIMESTAMP as a column reference.
                 end_arg = "now()"
         else:
-            assert start_snapshot is not None  # validated above
-            start_arg = f"{start_snapshot}::BIGINT"
-            if end_snapshot is not None:
-                end_arg = f"{end_snapshot}::BIGINT"
+            start_arg = f"{bounds.start}::BIGINT"
+            if bounds.end is not None:
+                end_arg = f"{bounds.end}::BIGINT"
             else:
                 snap = self.current_snapshot()
-                resolved_end = snap.snapshot_id if snap is not None else start_snapshot
+                resolved_end = snap.snapshot_id if snap is not None else bounds.start
                 end_arg = f"{resolved_end}::BIGINT"
 
         # Build column list

@@ -77,20 +77,15 @@ def join_or_begin_transaction(conn: duckdb.DuckDBPyConnection) -> Iterator[None]
             exc.add_note("The enclosing transaction must be rolled back, not committed.")
             raise
         return
+    in_body = False  # True from after BEGIN until the body finishes: cleanup can ROLLBACK at once
     try:
         conn.execute("BEGIN TRANSACTION")
-    except BaseException as exc:
-        _close_stale_transaction(conn, exc)
-        raise
-    try:
+        in_body = True
         yield
-    except BaseException as exc:
-        _close_stale_transaction(conn, exc, rollback_first=True)
-        raise
-    try:
+        in_body = False
         conn.execute("COMMIT")
     except BaseException as exc:
-        _close_stale_transaction(conn, exc)
+        _close_stale_transaction(conn, exc, rollback_first=in_body)
         raise
 
 
@@ -103,7 +98,9 @@ def _close_stale_transaction(
     """Roll back a transaction left open on ``conn`` by the failure ``exc``.
 
     With ``rollback_first`` a ``ROLLBACK`` is issued straight away; the state
-    is checked only if it fails.  A state check that fails counts as "open".
+    is checked only if it fails.  A state check that fails counts as "open",
+    so ``ROLLBACK`` is retried; the state is checked once more only if that
+    retry fails too.
 
     Cleanup failures are recorded as notes on ``exc``, the error being
     propagated, and never replace it -- except that an interrupt (a
@@ -125,15 +122,20 @@ def _close_stale_transaction(
     def rollback() -> object:
         return conn.execute("ROLLBACK")
 
-    def may_be_open() -> bool:
-        return attempt("Checking the transaction state failed", lambda: _connection_in_transaction(conn)) is not False
+    def check() -> object:
+        return attempt("Checking the transaction state failed", lambda: _connection_in_transaction(conn))
 
     if not (rollback_first and attempt("ROLLBACK after this error also failed", rollback) is not _FAILED):
-        if may_be_open():
-            attempt("Retrying ROLLBACK failed", rollback)
-            if may_be_open():
+        if check() is not False and attempt("Retrying ROLLBACK failed", rollback) is _FAILED:
+            state = check()
+            if state is True:
                 exc.add_note(
                     "The connection still has an open transaction; roll it back before using the catalog again."
+                )
+            elif state is _FAILED:
+                exc.add_note(
+                    "The connection's transaction state is unknown; if a transaction is open, "
+                    "roll it back before using the catalog again."
                 )
     if interrupts:
         raise interrupts[0]

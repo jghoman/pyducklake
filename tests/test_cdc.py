@@ -303,6 +303,19 @@ def test_cdc_numpy_bool_snapshot_bound_raises(table: Table) -> None:
         table.table_insertions(0, np.bool_(True))
 
 
+def test_cdc_snapshot_bound_whose_index_refuses_raises(table: Table) -> None:
+    """An object with ``__index__`` that raises TypeError (as numpy.bool_ does) is rejected, without numpy."""
+
+    class RefusesIndex:
+        def __index__(self) -> int:
+            raise TypeError("not an integer")
+
+    with pytest.raises(TypeError, match="start_snapshot must be an int snapshot id, got RefusesIndex"):
+        table.table_insertions(RefusesIndex())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="end_snapshot must be an int snapshot id, got RefusesIndex"):
+        table.table_insertions(0, RefusesIndex())  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize("bad", ["2024-01-01", date(2024, 1, 1), 0])
 def test_cdc_non_datetime_time_bound_raises(table: Table, bad: object) -> None:
     with pytest.raises(TypeError, match="start_time must be a datetime"):

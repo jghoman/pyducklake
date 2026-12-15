@@ -186,7 +186,12 @@ def _quote_identifier(name: str) -> str:
 class UpdateSpec:
     """Builder for partition spec changes.
 
-    Obtained via table.update_spec().
+    Obtained via table.update_spec(). On commit, the table's spec becomes
+    exactly the fields added to the builder, replacing any existing spec.
+    ``clear()`` discards fields added before it, so ``clear()`` followed by
+    ``add_field()`` sets the spec to the fields added after the clear.
+    ``clear()`` with no later ``add_field()`` removes all partitioning.
+    A builder with no calls changes nothing.
     """
 
     __slots__ = ("_table", "_fields", "_clear")
@@ -201,24 +206,34 @@ class UpdateSpec:
         source_column: str,
         transform: Transform = IDENTITY,
     ) -> UpdateSpec:
-        """Add a partition field."""
+        """Append a field to the pending spec.
+
+        On commit the pending fields become the table's entire spec, replacing
+        the existing one; existing fields are not kept.
+        """
         self._fields.append(PartitionField(source_column=source_column, transform=transform))
         return self
 
     def clear(self) -> UpdateSpec:
-        """Remove all partitioning (RESET PARTITIONED BY)."""
+        """Discard fields added so far and target an empty spec.
+
+        Fields added after this call are applied on commit. If none are,
+        commit removes all partitioning (RESET PARTITIONED BY).
+        """
         self._clear = True
         self._fields.clear()
         return self
 
     def commit(self) -> None:
-        """Apply partition changes via ALTER TABLE."""
+        """Apply partition changes via a single ALTER TABLE.
+
+        SET PARTITIONED BY replaces the existing spec, so pending fields are
+        applied without a preceding RESET, even after ``clear()``.
+        """
         fqn = self._table.fully_qualified_name
         conn = self._table.catalog.connection
 
-        if self._clear:
-            conn.execute(f"ALTER TABLE {fqn} RESET PARTITIONED BY")
-        elif self._fields:
+        if self._fields:
             parts: list[str] = []
             for field in self._fields:
                 col = _quote_identifier(field.source_column)
@@ -229,6 +244,8 @@ class UpdateSpec:
                     parts.append(col)
             partition_expr = ", ".join(parts)
             conn.execute(f"ALTER TABLE {fqn} SET PARTITIONED BY ({partition_expr})")
+        elif self._clear:
+            conn.execute(f"ALTER TABLE {fqn} RESET PARTITIONED BY")
 
         self._fields.clear()
         self._clear = False

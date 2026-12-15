@@ -429,8 +429,17 @@ maint.expire_snapshots(versions=5) # keep last 5 snapshots
 maint.rewrite_data_files()         # rewrite files with current sort order
 maint.cleanup_files()              # remove unreferenced files
 maint.delete_orphaned_files()      # remove orphaned files
-maint.checkpoint()                 # full maintenance pass
+maint.checkpoint()                 # full catalog-wide pass (see below)
 ```
+
+`checkpoint()` and the `pyducklake checkpoint` CLI command run DuckLake's `CHECKPOINT` on the whole catalog, not just one table. The steps are: flush inlined data, expire snapshots, merge adjacent files, rewrite data files, clean up old files, delete orphaned files. A table with the per-table option `auto_compact` set to false skips the flush, merge and rewrite steps. The CLI command asks for confirmation on a terminal unless given `--yes`; without `--yes` and with stdin not a terminal (piped or redirected, e.g. `printf 'y\n' |`), it refuses with a usage error (exit code 2). The pass is destructive:
+
+- Snapshots older than the catalog option `expire_older_than` are expired, so time travel to them stops working. This step is skipped when the option is unset.
+- Files scheduled for deletion, and unreferenced `.parquet` files under the data path (subdirectories included), are permanently deleted once older than `delete_older_than`. When unset, that is 2 days.
+- **Shared data path:** "unreferenced" means not referenced by *this* catalog. The live data files of another DuckLake catalog using the same data path, and other tools' `.parquet` files there, are deleted too. Give each catalog its own data path.
+- **`delete_older_than` set too low:** a file written by a transaction that has not committed yet, or still being read by an open reader, can be deleted. Keep it longer than the longest write transaction and the longest read.
+
+Set the options with `catalog.set_option(...)`. `compact()` (CLI `compact`) is the non-destructive alternative.
 
 See [`examples/maintenance/`](examples/maintenance/).
 

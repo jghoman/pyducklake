@@ -317,21 +317,119 @@ def test_update_spec_multiple_fields(table: Table) -> None:
 
 
 def test_update_spec_replace_partitioning(table: Table) -> None:
-    # Set initial partitioning
     table.update_spec().add_field("region").commit()
     assert table.spec.fields[0].source_column == "region"
 
-    # clear() wipes pending fields, so add_field after clear sets new partitioning
-    # But clear() sets _clear=True which takes precedence in commit()
-    # So we need two commits: one to clear, one to add new
+    # Fields added after clear() are applied: the spec becomes exactly those fields.
+    table.update_spec().clear().add_field("event_date", YEAR).commit()
+    assert table.spec == PartitionSpec(PartitionField("event_date", YEAR))
+
+
+def test_update_spec_set_after_reset_in_separate_commits(table: Table) -> None:
+    table.update_spec().add_field("region").commit()
     table.update_spec().clear().commit()
     assert table.spec.is_unpartitioned
 
     table.update_spec().add_field("event_date", YEAR).commit()
-    spec = table.spec
-    assert not spec.is_unpartitioned
-    assert spec.fields[0].source_column == "event_date"
-    assert spec.fields[0].transform == YEAR
+    assert table.spec == PartitionSpec(PartitionField("event_date", YEAR))
+
+
+def test_update_spec_clear_then_add_applied_by_ducklake(tmp_path: Path, catalog: Catalog, table: Table) -> None:
+    table.update_spec().add_field("region").commit()
+    table.update_spec().clear().add_field("name").commit()
+    catalog.close()
+
+    reopened_catalog = Catalog("test_cat", str(tmp_path / "meta.duckdb"), data_path=str(tmp_path / "data"))
+    reopened = reopened_catalog.load_table("part_tbl")
+    assert reopened.spec == PartitionSpec(PartitionField("name", IDENTITY))
+
+    # Disable inlining so the append writes data files.
+    reopened_catalog.connection.execute("CALL test_cat.set_option('data_inlining_row_limit', 0)")
+    reopened.append(
+        pa.table(
+            {
+                "id": pa.array([1, 2], type=pa.int32()),
+                "name": pa.array(["alice", "bob"], type=pa.string()),
+                "region": pa.array(["us", "eu"], type=pa.string()),
+                "event_date": pa.array([date(2024, 1, 1), date(2024, 1, 2)], type=pa.date32()),
+                "event_ts": pa.array([datetime(2024, 1, 1), datetime(2024, 1, 2)], type=pa.timestamp("us")),
+            }
+        )
+    )
+
+    files = [str(f) for f in reopened.inspect().files().column("data_file").to_pylist()]
+    assert len(files) == 2
+    assert {Path(f).parent.name for f in files} == {"name=alice", "name=bob"}
+    assert not any("region=" in f for f in files)
+    reopened_catalog.close()
+
+
+def test_update_spec_clear_then_add_context_manager(table: Table) -> None:
+    table.update_spec().add_field("event_date", YEAR).commit()
+
+    with table.update_spec() as s:
+        s.clear()
+        s.add_field("region", IDENTITY)
+
+    assert table.spec == PartitionSpec(PartitionField("region", IDENTITY))
+
+
+@pytest.mark.parametrize("initially_partitioned", [False, True])
+@pytest.mark.parametrize(
+    ("calls", "expected"),
+    [
+        ([("add", "region"), ("clear", None)], UNPARTITIONED),
+        ([("clear", None), ("add", "region")], PartitionSpec(PartitionField("region", IDENTITY))),
+        (
+            [("add", "region"), ("clear", None), ("add", "name")],
+            PartitionSpec(PartitionField("name", IDENTITY)),
+        ),
+        ([("clear", None), ("clear", None)], UNPARTITIONED),
+        (
+            [("clear", None), ("add", "region"), ("add", "name")],
+            PartitionSpec(PartitionField("region", IDENTITY), PartitionField("name", IDENTITY)),
+        ),
+    ],
+)
+def test_update_spec_clear_orderings(
+    table: Table,
+    initially_partitioned: bool,
+    calls: list[tuple[str, str | None]],
+    expected: PartitionSpec,
+) -> None:
+    if initially_partitioned:
+        table.update_spec().add_field("event_date", YEAR).commit()
+
+    builder = table.update_spec()
+    for op, column in calls:
+        if op == "clear":
+            builder.clear()
+        else:
+            assert column is not None
+            builder.add_field(column)
+    builder.commit()
+
+    assert table.spec == expected
+
+
+def test_update_spec_clear_then_add_is_one_snapshot(table: Table) -> None:
+    table.update_spec().add_field("region").commit()
+    before = len(table.snapshots())
+
+    table.update_spec().clear().add_field("event_date", YEAR).commit()
+
+    assert len(table.snapshots()) == before + 1
+    assert table.spec == PartitionSpec(PartitionField("event_date", YEAR))
+
+
+def test_update_spec_empty_builder_is_noop(table: Table) -> None:
+    table.update_spec().add_field("region").commit()
+    before = len(table.snapshots())
+
+    table.update_spec().commit()
+
+    assert len(table.snapshots()) == before
+    assert table.spec == PartitionSpec(PartitionField("region", IDENTITY))
 
 
 # -- UpdateSpec: clear on unpartitioned table is a no-op ----------------------

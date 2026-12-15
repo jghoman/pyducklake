@@ -80,7 +80,14 @@ UNSORTED = SortOrder()
 
 
 class UpdateSortOrder:
-    """Builder for sort order changes. Obtained via table.update_sort_order()."""
+    """Builder for sort order changes. Obtained via table.update_sort_order().
+
+    On commit, the table's sort order becomes exactly the fields added to the
+    builder, replacing any existing order. ``clear()`` discards fields added
+    before it, so ``clear()`` followed by ``add_field()`` sets the order to the
+    fields added after the clear. ``clear()`` with no later ``add_field()``
+    removes all sorting. A builder with no calls changes nothing.
+    """
 
     __slots__ = ("_table", "_fields", "_clear")
 
@@ -95,7 +102,11 @@ class UpdateSortOrder:
         direction: SortDirection = SortDirection.ASC,
         null_order: NullOrder = NullOrder.NULLS_LAST,
     ) -> UpdateSortOrder:
-        """Add a sort field. Returns self for chaining."""
+        """Append a field to the pending sort order. Returns self for chaining.
+
+        On commit the pending fields become the table's entire sort order,
+        replacing the existing one; existing fields are not kept.
+        """
         self._fields.append(
             SortField(
                 source_column=source_column,
@@ -106,22 +117,30 @@ class UpdateSortOrder:
         return self
 
     def clear(self) -> UpdateSortOrder:
-        """Remove all sorting (RESET SORTED BY). Returns self."""
+        """Discard fields added so far and target an empty sort order. Returns self.
+
+        Fields added after this call are applied on commit. If none are,
+        commit removes all sorting (RESET SORTED BY).
+        """
         self._clear = True
         self._fields.clear()
         return self
 
     def commit(self) -> None:
-        """Apply sort order changes via ALTER TABLE."""
+        """Apply sort order changes via a single ALTER TABLE.
+
+        SET SORTED BY replaces the existing order, so pending fields are
+        applied without a preceding RESET, even after ``clear()``.
+        """
         fqn = self._table.fully_qualified_name
         conn = self._table.catalog.connection
 
-        if self._clear:
-            conn.execute(f"ALTER TABLE {fqn} RESET SORTED BY")
-        elif self._fields:
+        if self._fields:
             parts = [f.to_sql() for f in self._fields]
             sort_expr = ", ".join(parts)
             conn.execute(f"ALTER TABLE {fqn} SET SORTED BY ({sort_expr})")
+        elif self._clear:
+            conn.execute(f"ALTER TABLE {fqn} RESET SORTED BY")
 
         self._fields.clear()
         self._clear = False

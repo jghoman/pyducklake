@@ -110,9 +110,41 @@ def test_expire_snapshots_no_error(table: Table) -> None:
 
 
 def test_expire_snapshots_with_versions(table: Table) -> None:
+    """Keep the two newest surviving snapshots, even with a gap between their IDs."""
     table.append(_make_arrow_table([1], ["a"]))
     table.append(_make_arrow_table([2], ["b"]))
-    table.maintenance().expire_snapshots(versions=1)
+    middle = table.snapshots()[-2].snapshot_id
+    table.catalog.connection.execute(
+        "CALL ducklake_expire_snapshots(?, versions := [?::UBIGINT])", [table.catalog.name, middle]
+    )
+    before = table.snapshots()
+
+    table.maintenance().expire_snapshots(versions=2, dry_run=True)
+    assert table.snapshots() == before
+    table.maintenance().expire_snapshots(versions=2)
+    assert table.snapshots() == before[-2:]
+    assert _rows(table) == [(1, "a"), (2, "b")]
+
+
+def test_expire_snapshots_enough_versions_to_keep_all(table: Table) -> None:
+    before = table.snapshots()
+    table.maintenance().expire_snapshots(versions=len(before))
+    table.maintenance().expire_snapshots(versions=len(before) + 1)
+    assert table.snapshots() == before
+
+
+@pytest.mark.parametrize("versions", [0, -1])
+def test_expire_snapshots_rejects_nonpositive_versions(table: Table, versions: int) -> None:
+    before = table.snapshots()
+    with pytest.raises(ValueError, match="versions"):
+        table.maintenance().expire_snapshots(versions=versions)
+    assert table.snapshots() == before
+
+
+@pytest.mark.parametrize("versions", [True, 1.5, "2"])
+def test_expire_snapshots_rejects_noninteger_versions(table: Table, versions: object) -> None:
+    with pytest.raises(TypeError, match="versions"):
+        table.maintenance().expire_snapshots(versions=versions)  # type: ignore[arg-type]
 
 
 def test_expire_snapshots_dry_run(table: Table) -> None:
@@ -360,8 +392,7 @@ def test_expire_then_time_travel(table: Table) -> None:
     table.maintenance().expire_snapshots(versions=1)
 
     snapshots_after = table.snapshots()
-    # At least one snapshot should have been expired
-    assert len(snapshots_after) <= len(snapshots_before)
+    assert snapshots_after == snapshots_before[-1:]
 
 
 # -- P1: expire_snapshots with older_than param --------------------------------

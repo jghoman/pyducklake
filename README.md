@@ -445,6 +445,10 @@ maint.delete_orphaned_files()      # remove orphaned files
 maint.checkpoint()                 # full catalog-wide pass (see below)
 ```
 
+`expire_snapshots(versions=N)` and `expire-snapshots --versions N` keep the newest N snapshots across the whole catalog.
+N must be at least 1. If the catalog has N or fewer snapshots, nothing expires.
+Use `--dry-run` to preview how many snapshots would expire before removing any history.
+
 `checkpoint()` and the `pyducklake checkpoint` CLI command run DuckLake's `CHECKPOINT` on the whole catalog, not just one table. The steps are: flush inlined data, expire snapshots, merge adjacent files, rewrite data files, clean up old files, delete orphaned files. A table with the per-table option `auto_compact` set to false skips the flush, merge and rewrite steps. The CLI command asks for confirmation on a terminal unless given `--yes`; without `--yes` and with stdin not a terminal (piped or redirected, e.g. `printf 'y\n' |`), it refuses with a usage error (exit code 2). The pass is destructive:
 
 - Snapshots older than the catalog option `expire_older_than` are expired, so time travel to them stops working. This step is skipped when the option is unset.

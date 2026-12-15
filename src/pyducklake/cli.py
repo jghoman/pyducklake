@@ -285,7 +285,7 @@ def compact(ctx: click.Context, table: str) -> None:
 
 @cli.command("expire-snapshots")
 @click.argument("table")
-@click.option("--versions", type=int, default=None, help="Number of versions to keep")
+@click.option("--versions", type=click.IntRange(min=1), default=None, help="Number of newest catalog snapshots to keep")
 @click.option("--older-than", default=None, help="Expire snapshots older than this timestamp")
 @click.option("--dry-run", is_flag=True, help="Show what would be expired without doing it")
 @click.pass_context
@@ -296,8 +296,8 @@ def expire_snapshots(
     older_than: str | None,
     dry_run: bool,
 ) -> None:
-    """Expire old snapshots. --versions and --older-than are mutually exclusive."""
-    from pyducklake.maintenance import validate_older_than
+    """Expire old snapshots across the catalog. --versions and --older-than are mutually exclusive."""
+    from pyducklake.maintenance import snapshot_retention, validate_older_than
 
     if older_than is not None and versions is not None:
         raise click.UsageError("--older-than and --versions are mutually exclusive; give only one.", ctx)
@@ -312,17 +312,20 @@ def expire_snapshots(
         tbl = cat.load_table(_resolve_table_identifier(table))
 
         if dry_run:
-            snapshots = tbl.snapshots()
-            click.echo(f"Table {table} has {len(snapshots)} snapshot(s).")
             if versions is not None:
-                would_expire = max(0, len(snapshots) - versions)
-                click.echo(f"Would expire {would_expire} snapshot(s) (keeping {versions}).")
-            if older_than is not None:
-                click.echo(f"Would expire snapshots older than {older_than}.")
+                to_expire, keep = snapshot_retention(cat, versions)
+                click.echo(f"Catalog {cat.name} has {len(to_expire) + keep} snapshot(s).")
+                click.echo(f"Would expire {len(to_expire)} snapshot(s) (keeping {keep}).")
+            else:
+                click.echo(f"Catalog {cat.name} has {len(tbl.snapshots())} snapshot(s).")
+                if older_than is not None:
+                    click.echo(f"Would expire snapshots older than {older_than}.")
             click.echo("Dry run — no changes made.")
         else:
             tbl.maintenance().expire_snapshots(older_than=older_than, versions=versions)
-            click.echo(f"Expired snapshots for: {table}")
+            click.echo(f"Expired snapshots for catalog: {cat.name}")
+    except NoSuchTableError as e:
+        raise click.UsageError(f"table '{table}' does not exist.", ctx) from e
     finally:
         cat.close()
 

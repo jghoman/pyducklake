@@ -20,6 +20,22 @@ def validate_older_than(value: str) -> None:
         raise ValueError(f"Invalid older_than value: {value!r}. Expected format 'YYYY-MM-DD HH:MM:SS'.")
 
 
+def snapshot_retention(catalog: Catalog, versions: object) -> tuple[list[int], int]:
+    """Return the snapshot IDs to expire and the number kept, for execution and CLI previews."""
+    from pyducklake.catalog import quote_identifier
+
+    if isinstance(versions, bool) or not isinstance(versions, int):
+        raise TypeError("versions must be an integer")
+    if versions < 1:
+        raise ValueError("versions must be at least 1")
+
+    # DuckLake takes IDs to expire. Earlier expirations can leave gaps in the sequence.
+    name = quote_identifier(catalog.name)
+    rows = catalog.fetchall(f"SELECT snapshot_id FROM {name}.snapshots() ORDER BY snapshot_id")
+    ids = [int(row[0]) for row in rows]
+    return ids[:-versions], min(len(ids), versions)
+
+
 class MaintenanceTable:
     """Table maintenance operations. Obtained via ``table.maintenance()``."""
 
@@ -81,16 +97,16 @@ class MaintenanceTable:
         versions: int | None = None,
         dry_run: bool = False,
     ) -> None:
-        """Remove old snapshots.
+        """Remove old snapshots across the entire catalog.
 
         Args:
             older_than: Timestamp string (``'YYYY-MM-DD HH:MM:SS'``).
-            versions: Number of versions to keep.
+            versions: Keep the newest N snapshots. Must be a positive integer.
             dry_run: If True, report what would be expired without acting.
 
         Raises:
-            ValueError: If both ``older_than`` and ``versions`` are given;
-                ducklake accepts only one expiration criterion at a time.
+            TypeError: If ``versions`` is not an integer.
+            ValueError: If ``versions`` is less than one or both criteria are given.
         """
         from pyducklake.catalog import escape_string_literal
 
@@ -100,12 +116,19 @@ class MaintenanceTable:
         catalog_name = self._table.catalog.name
         conn = self._table.catalog.connection
 
+        if versions is not None:
+            to_expire, _ = snapshot_retention(self._table.catalog, versions)
+            if to_expire:
+                conn.execute(
+                    "CALL ducklake_expire_snapshots(?, versions := ?::UBIGINT[], dry_run := ?)",
+                    [catalog_name, to_expire, dry_run],
+                )
+            return
+
         params: list[str] = [f"'{escape_string_literal(catalog_name)}'"]
         if older_than is not None:
             validate_older_than(older_than)
             params.append(f"older_than := '{escape_string_literal(older_than)}'")
-        if versions is not None:
-            params.append(f"versions := [{versions}::UBIGINT]")
         if dry_run:
             params.append("dry_run := true")
 

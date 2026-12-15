@@ -6,10 +6,11 @@ import os
 import tempfile
 
 import pyarrow as pa
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from pyducklake import Catalog, Schema
+from pyducklake import Catalog, Schema, Transaction, TransactionAlreadyActiveError
 from pyducklake.expressions import (
     AlwaysFalse,
     AlwaysTrue,
@@ -20,6 +21,7 @@ from pyducklake.expressions import (
     Not,
     Or,
 )
+from pyducklake.transaction import _connection_in_transaction
 from pyducklake.types import (
     IntegerType,
     NestedField,
@@ -215,6 +217,77 @@ class TestDeleteConsistency:
         table.append(df)
         table.delete(AlwaysFalse())
         assert table.scan().count() == df.num_rows
+
+
+# ---------------------------------------------------------------------------
+# Property: transaction guard agrees with a connection-state model
+# ---------------------------------------------------------------------------
+
+# Single ops, plus the "write, rejected nested begin, commit" run as one
+# element so it shows up in most examples rather than by chance.
+_TXN_OPS = st.lists(
+    st.one_of(
+        st.sampled_from(["begin_txn", "user_begin", "append", "commit", "rollback"]).map(lambda op: [op]),
+        st.just(["begin_txn", "append", "begin_txn", "commit"]),
+    ),
+    max_size=12,
+).map(lambda chunks: [op for chunk in chunks for op in chunk])
+
+
+class TestTransactionGuard:
+    @given(ops=_TXN_OPS)
+    @settings(max_examples=25, deadline=None)
+    def test_guard_matches_model_and_committed_rows_persist(self, ops: list[str]) -> None:
+        """begin_transaction() raises iff a transaction is open; committed appends are kept."""
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+        conn = cat.connection
+        open_txn: Transaction | None = None
+        user_open = False
+        pending = 0
+        committed = 0
+        next_id = 0
+
+        for op in ops:
+            is_open = open_txn is not None or user_open
+            assert _connection_in_transaction(conn) is is_open
+            if op == "begin_txn":
+                if is_open:
+                    with pytest.raises(TransactionAlreadyActiveError):
+                        cat.begin_transaction()
+                else:
+                    open_txn = cat.begin_transaction()
+            elif op == "user_begin":
+                if not is_open:
+                    conn.execute("BEGIN TRANSACTION")
+                    user_open = True
+            elif op == "append":
+                table.append(pa.table({"id": [next_id], "name": ["x"], "value": [0]}, schema=_TEST_ARROW_SCHEMA))
+                next_id += 1
+                if is_open:
+                    pending += 1
+                else:
+                    committed += 1
+            elif op in ("commit", "rollback") and is_open:
+                if open_txn is not None:
+                    if op == "commit":
+                        open_txn.commit()
+                    else:
+                        open_txn.rollback()
+                    open_txn = None
+                else:
+                    conn.execute("COMMIT" if op == "commit" else "ROLLBACK")
+                    user_open = False
+                if op == "commit":
+                    committed += pending
+                pending = 0
+
+        if open_txn is not None:
+            open_txn.rollback()
+        elif user_open:
+            conn.execute("ROLLBACK")
+        assert _connection_in_transaction(conn) is False
+        assert table.scan().count() == committed
 
 
 # ---------------------------------------------------------------------------

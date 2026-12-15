@@ -403,6 +403,8 @@ with catalog.begin_transaction() as txn:
     # Commits on clean exit; rolls back on exception
 ```
 
+Transactions do not nest. `begin_transaction()` raises `TransactionAlreadyActiveError` if a transaction is already open on the catalog's connection, whether from another `Transaction` or a raw `BEGIN`. The open transaction is not affected.
+
 See [`examples/multi_table_transaction/`](examples/multi_table_transaction/).
 
 ### Table Maintenance

@@ -7,6 +7,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from pyducklake import Catalog, Schema, Table
@@ -160,6 +161,113 @@ def test_update_sort_order_clear(table: Table) -> None:
 
     table.update_sort_order().clear().commit()
     assert table.sort_order.is_unsorted
+
+
+def test_update_sort_order_clear_then_add(table: Table) -> None:
+    table.update_sort_order().add_field("name").commit()
+
+    # Fields added after clear() are applied: the order becomes exactly those fields.
+    table.update_sort_order().clear().add_field("region", SortDirection.DESC).commit()
+
+    assert table.sort_order == SortOrder(fields=(SortField("region", SortDirection.DESC),))
+
+
+def test_update_sort_order_clear_then_add_applied_by_ducklake(tmp_path: Path, catalog: Catalog, table: Table) -> None:
+    table.update_sort_order().add_field("name").commit()
+    table.update_sort_order().clear().add_field("id", SortDirection.DESC).commit()
+    catalog.close()
+
+    reopened_catalog = Catalog("test_cat", str(tmp_path / "meta.duckdb"), data_path=str(tmp_path / "data"))
+    reopened = reopened_catalog.load_table("sort_tbl")
+    assert reopened.sort_order == SortOrder(fields=(SortField("id", SortDirection.DESC),))
+
+    # Disable inlining so the append writes a data file.
+    reopened_catalog.connection.execute("CALL test_cat.set_option('data_inlining_row_limit', 0)")
+    reopened.append(
+        pa.table(
+            {
+                "id": pa.array([2, 3, 1], type=pa.int32()),
+                # Ascending by name would be ids 1, 2, 3 -- the replaced order.
+                "name": pa.array(["b", "c", "a"], type=pa.string()),
+                "region": pa.array(["us", "eu", "us"], type=pa.string()),
+                "event_date": pa.array([date(2024, 1, 1)] * 3, type=pa.date32()),
+                "event_ts": pa.array([datetime(2024, 1, 1)] * 3, type=pa.timestamp("us")),
+            }
+        )
+    )
+
+    files = reopened.inspect().files().column("data_file").to_pylist()
+    assert len(files) == 1
+    assert pq.read_table(str(files[0])).column("id").to_pylist() == [3, 2, 1]
+    reopened_catalog.close()
+
+
+def test_update_sort_order_clear_then_add_context_manager(table: Table) -> None:
+    table.update_sort_order().add_field("name").commit()
+
+    with table.update_sort_order() as s:
+        s.clear()
+        s.add_field("region")
+
+    assert table.sort_order == SortOrder(fields=(SortField("region"),))
+
+
+@pytest.mark.parametrize("initially_sorted", [False, True])
+@pytest.mark.parametrize(
+    ("calls", "expected"),
+    [
+        ([("add", "region"), ("clear", None)], UNSORTED),
+        ([("clear", None), ("add", "region")], SortOrder(fields=(SortField("region"),))),
+        (
+            [("add", "region"), ("clear", None), ("add", "name")],
+            SortOrder(fields=(SortField("name"),)),
+        ),
+        ([("clear", None), ("clear", None)], UNSORTED),
+        (
+            [("clear", None), ("add", "region"), ("add", "name")],
+            SortOrder(fields=(SortField("region"), SortField("name"))),
+        ),
+    ],
+)
+def test_update_sort_order_clear_orderings(
+    table: Table,
+    initially_sorted: bool,
+    calls: list[tuple[str, str | None]],
+    expected: SortOrder,
+) -> None:
+    if initially_sorted:
+        table.update_sort_order().add_field("id", SortDirection.DESC).commit()
+
+    builder = table.update_sort_order()
+    for op, column in calls:
+        if op == "clear":
+            builder.clear()
+        else:
+            assert column is not None
+            builder.add_field(column)
+    builder.commit()
+
+    assert table.sort_order == expected
+
+
+def test_update_sort_order_clear_then_add_is_one_snapshot(table: Table) -> None:
+    table.update_sort_order().add_field("name").commit()
+    before = len(table.snapshots())
+
+    table.update_sort_order().clear().add_field("region").commit()
+
+    assert len(table.snapshots()) == before + 1
+    assert table.sort_order == SortOrder(fields=(SortField("region"),))
+
+
+def test_update_sort_order_empty_builder_is_noop(table: Table) -> None:
+    table.update_sort_order().add_field("name").commit()
+    before = len(table.snapshots())
+
+    table.update_sort_order().commit()
+
+    assert len(table.snapshots()) == before
+    assert table.sort_order == SortOrder(fields=(SortField("name"),))
 
 
 def test_update_sort_order_chaining(table: Table) -> None:

@@ -6,6 +6,7 @@ import os
 import tempfile
 
 import pyarrow as pa
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -20,6 +21,8 @@ from pyducklake.expressions import (
     Not,
     Or,
 )
+from pyducklake.partitioning import IDENTITY, PartitionField, PartitionSpec
+from pyducklake.sorting import SortField, SortOrder
 from pyducklake.types import (
     IntegerType,
     NestedField,
@@ -308,6 +311,94 @@ class TestSchemaEvolution:
         result_sorted = result.sort_by("id")
         df_sorted = df.sort_by("id")
         assert result_sorted.column("id").to_pylist() == df_sorted.column("id").to_pylist()
+
+
+# ---------------------------------------------------------------------------
+# Property: spec / sort-order builders commit what a simple model predicts
+# ---------------------------------------------------------------------------
+
+# A builder call: ("clear", None) or ("add", column).
+_BuilderCall = tuple[str, str | None]
+
+_builder_calls: st.SearchStrategy[list[_BuilderCall]] = st.lists(
+    st.one_of(
+        st.just(("clear", None)),
+        st.tuples(st.just("add"), st.sampled_from(["id", "name", "value"])),
+    ),
+    max_size=6,
+)
+
+
+def _model_builder(initial: list[str], calls: list[_BuilderCall]) -> list[str]:
+    """Final committed columns: clear() discards pending fields, the last state wins,
+    and a builder with no calls leaves the table unchanged."""
+    pending: list[str] = []
+    cleared = False
+    for op, column in calls:
+        if op == "clear":
+            pending = []
+            cleared = True
+        else:
+            assert column is not None
+            pending.append(column)
+    if pending or cleared:
+        return pending
+    return initial
+
+
+def _initial_columns() -> st.SearchStrategy[list[str]]:
+    return st.lists(st.sampled_from(["id", "name", "value"]), max_size=2, unique=True)
+
+
+class TestSpecBuilderModel:
+    @given(initial=_initial_columns(), calls=_builder_calls)
+    @settings(max_examples=30, deadline=None)
+    def test_update_spec_matches_model(self, initial: list[str], calls: list[_BuilderCall]) -> None:
+        expected = _model_builder(initial, calls)
+
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+        if initial:
+            init_builder = table.update_spec()
+            for column in initial:
+                init_builder.add_field(column)
+            init_builder.commit()
+
+        builder = table.update_spec()
+        for op, column in calls:
+            if op == "clear":
+                builder.clear()
+            else:
+                assert column is not None
+                builder.add_field(column)
+        builder.commit()
+
+        assert table.spec == PartitionSpec(*(PartitionField(c, IDENTITY) for c in expected))
+
+    @pytest.mark.duckdb15
+    @given(initial=_initial_columns(), calls=_builder_calls)
+    @settings(max_examples=30, deadline=None)
+    def test_update_sort_order_matches_model(self, initial: list[str], calls: list[_BuilderCall]) -> None:
+        expected = _model_builder(initial, calls)
+
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+        if initial:
+            init_builder = table.update_sort_order()
+            for column in initial:
+                init_builder.add_field(column)
+            init_builder.commit()
+
+        builder = table.update_sort_order()
+        for op, column in calls:
+            if op == "clear":
+                builder.clear()
+            else:
+                assert column is not None
+                builder.add_field(column)
+        builder.commit()
+
+        assert table.sort_order == SortOrder(fields=tuple(SortField(c) for c in expected))
 
 
 # ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import pyarrow as pa
@@ -206,15 +207,94 @@ def test_expire_snapshots_dry_run(runner: CliRunner, meta_db: str, data_dir: str
     assert "snapshot" in result.output.lower()
 
 
-def test_checkpoint_command(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:
-    """Checkpoint runs without error."""
+def _setup_checkpoint_catalog(meta_db: str, data_dir: str, schema: Schema) -> Path:
+    """Table with inlined rows (only a full checkpoint flushes them) plus a 30-day-old orphan."""
     cat = _create_catalog(meta_db, data_dir)
-    cat.create_table("users", simple_schema)
+    tbl = cat.create_table("users", schema)
+    tbl.append(pa.table({"id": pa.array([1, 2], type=pa.int32()), "name": pa.array(["a", "b"])}))
     cat.close()
+    orphan = Path(data_dir) / "orphan.parquet"
+    orphan.write_bytes(b"not referenced by the catalog")
+    mtime = time.time() - 30 * 86400
+    os.utime(orphan, (mtime, mtime))
+    return orphan
+
+
+def _checkpoint_state(meta_db: str, data_dir: str) -> tuple[int, list[tuple[object, ...]]]:
+    """(data file count, rows read from the data) for the users table."""
+    cat = _create_catalog(meta_db, data_dir)
+    try:
+        tbl = cat.load_table("users")
+        result = tbl.scan().to_arrow()
+        rows = sorted(zip(result.column("id").to_pylist(), result.column("name").to_pylist(), strict=True), key=repr)
+        return tbl.inspect().files().num_rows, rows
+    finally:
+        cat.close()
+
+
+def test_checkpoint_command_with_yes(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:
+    """--yes runs the full pass: flushes inlined data and deletes old orphans."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert "Checkpoint complete." in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (1, [(1, "a"), (2, "b")])
+    assert not orphan.exists()
+
+
+def test_checkpoint_command_without_yes_noninteractive_aborts(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema
+) -> None:
+    """No --yes and no input on stdin: non-zero exit, nothing changed."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
 
     result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"])
+    assert result.exit_code != 0
+    assert "Checkpoint complete." not in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (0, [(1, "a"), (2, "b")])
+    assert orphan.exists()
+
+
+def test_checkpoint_command_prompt_declined(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema
+) -> None:
+    """Answering "n" at the prompt aborts without changes."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"], input="n\n")
+    assert result.exit_code != 0
+    assert "permanently delete" in result.output
+    assert "Checkpoint complete." not in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (0, [(1, "a"), (2, "b")])
+    assert orphan.exists()
+
+
+def test_checkpoint_command_prompt_accepted(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema
+) -> None:
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "Checkpoint complete." in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (1, [(1, "a"), (2, "b")])
+    assert not orphan.exists()
+
+
+def test_checkpoint_command_help_describes_destructive_pass(runner: CliRunner) -> None:
+    result = runner.invoke(cli, ["--uri", "dummy", "checkpoint", "--help"])
     assert result.exit_code == 0
-    assert "Checkpoint complete" in result.output
+    text = " ".join(result.output.split())
+    assert "whole catalog" in text
+    assert "permanently deletes" in text
+    assert ".parquet" in text
+    assert "compact" in text
+    assert "--yes" in text
 
 
 def test_spec_command(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:

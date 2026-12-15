@@ -6,6 +6,7 @@ import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from pyducklake.catalog import Catalog
     from pyducklake.table import Table
 
 __all__ = ["MaintenanceTable"]
@@ -153,7 +154,58 @@ class MaintenanceTable:
         conn.execute(sql)
 
     def checkpoint(self) -> None:
-        """Run all maintenance operations sequentially."""
-        catalog_name = self._table.catalog.name
-        conn = self._table.catalog.connection
-        conn.execute(f'CHECKPOINT "{catalog_name}"')
+        """Run DuckLake's full maintenance pass over the whole catalog.
+
+        Catalog-wide: every table in this table's catalog is maintained, not
+        only this one. Issues ``CHECKPOINT <catalog>``, which DuckLake executes
+        as this sequence:
+
+        1. ``ducklake_flush_inlined_data``: write inlined rows to data files.
+        2. ``ducklake_expire_snapshots``: expire snapshots older than the
+           catalog option ``expire_older_than``. Skipped when that option is
+           unset (the default).
+        3. ``ducklake_merge_adjacent_files``: compact small files.
+        4. ``ducklake_rewrite_data_files``: rewrite files whose deleted
+           fraction exceeds the catalog option ``rewrite_delete_threshold``.
+        5. ``ducklake_cleanup_old_files``: delete files scheduled for deletion
+           longer ago than the catalog option ``delete_older_than``.
+        6. ``ducklake_delete_orphaned_files``: delete ``.parquet`` files under
+           the data path, subdirectories included, that this catalog does not
+           reference and whose modification time is older than
+           ``delete_older_than``.
+
+        The per-table ``auto_compact`` option, when false, skips steps 1, 3
+        and 4 for that table. ``delete_older_than`` defaults to 2 days.
+
+        Warning:
+            Steps 2, 5 and 6 are destructive and cannot be undone. Expired
+            snapshots can no longer be time-travelled to. Steps 5 and 6 delete
+            files even with no maintenance options configured. Two ways this
+            loses live data:
+
+            - Shared data path: step 6 treats every ``.parquet`` file this
+              catalog does not reference as an orphan. That includes the live
+              data files of another DuckLake catalog using the same data path,
+              and any other tool's ``.parquet`` files there; checkpointing one
+              catalog can make another catalog's tables unreadable. Give each
+              catalog its own data path.
+            - ``delete_older_than`` set too low: a file written by a
+              transaction that has not committed yet, or still being read by an
+              open reader, can be deleted. Keep the option longer than the
+              longest write transaction and the longest read.
+
+            Set the options with :meth:`Catalog.set_option`, or call the
+            individual methods of this class for finer control;
+            :meth:`compact` alone deletes nothing.
+        """
+        _checkpoint_catalog(self._table.catalog)
+
+
+def _checkpoint_catalog(catalog: Catalog) -> None:
+    """Run ``CHECKPOINT`` on ``catalog``; see :meth:`MaintenanceTable.checkpoint`.
+
+    Shared by :meth:`MaintenanceTable.checkpoint` and the CLI ``checkpoint`` command.
+    """
+    from pyducklake.catalog import quote_identifier
+
+    catalog.connection.execute(f"CHECKPOINT {quote_identifier(catalog.name)}")

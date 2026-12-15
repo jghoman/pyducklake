@@ -206,7 +206,17 @@ class Schema:
     # -- Field lookup --------------------------------------------------------
 
     def find_field(self, name_or_id: str | int, case_sensitive: bool = True) -> NestedField:
-        """Find a field by name or field_id. Raises ValueError if not found."""
+        """Find a field by name or field_id.
+
+        Raises:
+            TypeError: If ``name_or_id`` is not a ``str`` or ``int``. ``bool`` is
+                rejected even though it subclasses ``int``.
+            ValueError: If no matching field exists.
+        """
+        # bool subclasses int; without this, True/False would look up field_id 1/0.
+        if isinstance(name_or_id, bool) or not isinstance(name_or_id, str | int):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError(f"name_or_id must be str or int, got {type(name_or_id).__name__}")
+
         if isinstance(name_or_id, int):
             field = self._id_to_field.get(name_or_id)
             if field is None:
@@ -227,11 +237,19 @@ class Schema:
         raise ValueError(f"Field {name_or_id!r} not found")
 
     def find_type(self, name_or_id: str | int, case_sensitive: bool = True) -> DucklakeType:
-        """Find a field's type by name or field_id."""
+        """Find a field's type by name or field_id. Raises as :meth:`find_field`."""
         return self.find_field(name_or_id, case_sensitive=case_sensitive).field_type
 
     def find_column_name(self, field_id: int) -> str | None:
-        """Find a column name by field_id. Returns None if not found."""
+        """Find a column name by field_id. Returns None if not found.
+
+        Raises:
+            TypeError: If ``field_id`` is not an ``int``. ``bool`` is rejected
+                even though it subclasses ``int``.
+        """
+        # bool subclasses int; without this, True/False would look up field_id 1/0.
+        if isinstance(field_id, bool) or not isinstance(field_id, int):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError(f"field_id must be int, got {type(field_id).__name__}")
         field = self._id_to_field.get(field_id)
         return field.name if field is not None else None
 

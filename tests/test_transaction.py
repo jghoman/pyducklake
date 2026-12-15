@@ -520,6 +520,183 @@ def test_join_or_begin_notes_transaction_left_open_after_commit_failure(catalog:
     real.execute("ROLLBACK")
 
 
+_STATE_CHECK = "SELECT CURRENT_TRANSACTION_ID()"
+
+
+class _Injected:
+    """Connection proxy that raises queued exceptions from given statements.
+
+    ``rules`` maps an upper-cased statement to a queue consumed one entry per
+    call: ``None`` passes the call through; ``(error, run_first)`` raises
+    ``error``, after really running the statement if ``run_first``.  Each
+    transaction-state check runs ``_STATE_CHECK`` twice.
+    """
+
+    def __init__(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        rules: dict[str, list[tuple[BaseException, bool] | None]],
+    ) -> None:
+        self._conn = conn
+        self._rules = {key: list(queue) for key, queue in rules.items()}
+
+    def execute(self, sql: str, *args: Any, **kwargs: Any) -> duckdb.DuckDBPyConnection:
+        queue = self._rules.get(sql.strip().upper())
+        rule = queue.pop(0) if queue else None
+        if rule is None:
+            return self._conn.execute(sql, *args, **kwargs)
+        error, run_first = rule
+        if run_first:
+            self._conn.execute(sql, *args, **kwargs)
+        raise error
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+def _injected(
+    conn: duckdb.DuckDBPyConnection, rules: dict[str, list[tuple[BaseException, bool] | None]]
+) -> duckdb.DuckDBPyConnection:
+    return cast(duckdb.DuckDBPyConnection, _Injected(conn, rules))
+
+
+def test_join_or_begin_interrupt_after_begin_closes_transaction(catalog: Catalog, table: Table) -> None:
+    real = catalog.connection
+    interrupt = KeyboardInterrupt()
+    conn = _injected(real, {"BEGIN TRANSACTION": [(interrupt, True)]})
+
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        with join_or_begin_transaction(conn):
+            pytest.fail("body must not run")
+
+    assert excinfo.value is interrupt
+    assert _connection_in_transaction(real) is False
+    # The next write commits its own snapshot instead of joining a stale transaction.
+    snapshots_before = len(table.snapshots())
+    with join_or_begin_transaction(real):
+        real.execute(f"INSERT INTO {table.fully_qualified_name} VALUES (1, 'alice', 10)")
+    assert len(table.snapshots()) == snapshots_before + 1
+
+
+def test_join_or_begin_begin_failure_without_transaction_adds_no_notes(catalog: Catalog) -> None:
+    real = catalog.connection
+    error = duckdb.ConnectionException("injected BEGIN failure")
+    conn = _injected(real, {"BEGIN TRANSACTION": [(error, False)]})
+
+    with pytest.raises(duckdb.ConnectionException) as excinfo:
+        with join_or_begin_transaction(conn):
+            pytest.fail("body must not run")
+
+    assert excinfo.value is error
+    assert getattr(excinfo.value, "__notes__", []) == []
+    assert _connection_in_transaction(real) is False
+
+
+def test_join_or_begin_interrupted_rollback_still_rolls_back_then_reraises_interrupt(
+    catalog: Catalog, table: Table
+) -> None:
+    """Original is an ordinary error: cleanup finishes, then the interrupt propagates."""
+    table.append(_make_df([1], ["alice"], [10]))
+    real = catalog.connection
+    interrupt = KeyboardInterrupt()
+    conn = _injected(real, {"ROLLBACK": [(interrupt, False)]})
+    error = RuntimeError("boom")
+
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        with join_or_begin_transaction(conn):
+            conn.execute(f"DELETE FROM {table.fully_qualified_name}")
+            raise error
+
+    assert excinfo.value is interrupt
+    assert excinfo.value.__context__ is error
+    assert any("ROLLBACK after this error also failed" in note for note in error.__notes__)
+    assert _connection_in_transaction(real) is False
+    assert _ids(table) == [1]
+
+
+def test_join_or_begin_interrupt_during_cleanup_of_interrupt_keeps_original(catalog: Catalog, table: Table) -> None:
+    table.append(_make_df([1], ["alice"], [10]))
+    real = catalog.connection
+    second = KeyboardInterrupt("second")
+    conn = _injected(real, {"ROLLBACK": [(second, False)]})
+    first = KeyboardInterrupt("first")
+
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        with join_or_begin_transaction(conn):
+            conn.execute(f"DELETE FROM {table.fully_qualified_name}")
+            raise first
+
+    assert excinfo.value is first
+    assert any("ROLLBACK after this error also failed: KeyboardInterrupt('second')" in n for n in first.__notes__)
+    assert _connection_in_transaction(real) is False
+    assert _ids(table) == [1]
+
+
+def test_join_or_begin_unknown_state_after_failed_commit_still_rolls_back(catalog: Catalog, table: Table) -> None:
+    table.append(_make_df([1], ["alice"], [10]))
+    real = catalog.connection
+    commit_error = duckdb.TransactionException("injected COMMIT failure")
+    check_error = duckdb.ConnectionException("injected state-check failure")
+    # Entry check (2 SELECTs) passes; the first recovery check fails after running.
+    conn = _injected(
+        real,
+        {"COMMIT": [(commit_error, False)], _STATE_CHECK: [None, None, (check_error, True)]},
+    )
+
+    with pytest.raises(duckdb.TransactionException) as excinfo:
+        with join_or_begin_transaction(conn):
+            conn.execute(f"DELETE FROM {table.fully_qualified_name}")
+
+    assert excinfo.value is commit_error
+    assert any("Checking the transaction state failed" in note for note in commit_error.__notes__)
+    assert not any("still has an open transaction" in note for note in commit_error.__notes__)
+    assert _connection_in_transaction(real) is False
+    assert _ids(table) == [1]
+
+
+def test_join_or_begin_unknown_state_after_rollback_retry_is_noted_as_open(catalog: Catalog) -> None:
+    real = catalog.connection
+    commit_error = duckdb.TransactionException("injected COMMIT failure")
+    check_error = duckdb.ConnectionException("injected state-check failure")
+    # Entry check and first recovery check pass; the final check fails.
+    conn = _injected(
+        real,
+        {"COMMIT": [(commit_error, False)], _STATE_CHECK: [None, None, None, None, (check_error, False)]},
+    )
+
+    with pytest.raises(duckdb.TransactionException) as excinfo:
+        with join_or_begin_transaction(conn):
+            pass
+
+    assert excinfo.value is commit_error
+    assert any("Checking the transaction state failed" in note for note in commit_error.__notes__)
+    assert any("still has an open transaction" in note for note in commit_error.__notes__)
+    assert _connection_in_transaction(real) is False
+
+
+def test_join_or_begin_interrupted_state_check_still_rolls_back_then_reraises_interrupt(
+    catalog: Catalog, table: Table
+) -> None:
+    table.append(_make_df([1], ["alice"], [10]))
+    real = catalog.connection
+    commit_error = duckdb.TransactionException("injected COMMIT failure")
+    interrupt = KeyboardInterrupt()
+    conn = _injected(
+        real,
+        {"COMMIT": [(commit_error, False)], _STATE_CHECK: [None, None, (interrupt, True)]},
+    )
+
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        with join_or_begin_transaction(conn):
+            conn.execute(f"DELETE FROM {table.fully_qualified_name}")
+
+    assert excinfo.value is interrupt
+    assert excinfo.value.__context__ is commit_error
+    assert any("Checking the transaction state failed" in note for note in commit_error.__notes__)
+    assert _connection_in_transaction(real) is False
+    assert _ids(table) == [1]
+
+
 def test_join_or_begin_joins_open_transaction_without_finalizing_it(catalog: Catalog, table: Table) -> None:
     table.append(_make_df([1], ["alice"], [10]))
     conn = catalog.connection

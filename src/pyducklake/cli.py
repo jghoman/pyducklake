@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 import click
@@ -295,11 +296,20 @@ def expire_snapshots(
     older_than: str | None,
     dry_run: bool,
 ) -> None:
-    """Expire old snapshots."""
+    """Expire old snapshots. --versions and --older-than are mutually exclusive."""
+    from pyducklake.maintenance import validate_older_than
+
+    if older_than is not None and versions is not None:
+        raise click.UsageError("--older-than and --versions are mutually exclusive; give only one.", ctx)
+    if older_than is not None:
+        try:
+            validate_older_than(older_than)
+        except ValueError as e:
+            raise click.UsageError(str(e), ctx) from e
+
     cat = _open_catalog(ctx)
     try:
         tbl = cat.load_table(_resolve_table_identifier(table))
-        cat_name = cat.name
 
         if dry_run:
             snapshots = tbl.snapshots()
@@ -311,33 +321,58 @@ def expire_snapshots(
                 click.echo(f"Would expire snapshots older than {older_than}.")
             click.echo("Dry run — no changes made.")
         else:
-            from pyducklake.catalog import escape_string_literal
-            from pyducklake.maintenance import validate_older_than
-
-            esc_name = escape_string_literal(cat_name)
-            params: list[str] = [f"'{esc_name}'"]
-            if older_than is not None:
-                validate_older_than(older_than)
-                params.append(f"older_than := '{escape_string_literal(older_than)}'")
-            if versions is not None:
-                params.append(f"versions := [{versions}::UBIGINT]")
-
-            cat.connection.execute(f"CALL ducklake_expire_snapshots({', '.join(params)})")
+            tbl.maintenance().expire_snapshots(older_than=older_than, versions=versions)
             click.echo(f"Expired snapshots for: {table}")
     finally:
         cat.close()
 
 
+_CHECKPOINT_PROMPT = (
+    "This runs the full DuckLake maintenance pass for the whole catalog and permanently deletes "
+    "unreferenced .parquet files under the data path older than delete_older_than (default 2 days), "
+    "including other catalogs' or tools' files there. Use 'compact' for non-destructive compaction. Continue?"
+)
+
+
+def _stdin_is_tty() -> bool:
+    return sys.stdin.isatty()
+
+
 @cli.command("checkpoint")
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    help="Run without the confirmation prompt (required when stdin is not a terminal).",
+)
 @click.pass_context
-def checkpoint(ctx: click.Context) -> None:
-    """Run all maintenance operations."""
+def checkpoint(ctx: click.Context, yes: bool) -> None:
+    """Run the full DuckLake maintenance pass for the whole catalog.
+
+    Flushes inlined data, expires snapshots older than the catalog option
+    expire_older_than (skipped when unset), merges and rewrites data files,
+    then permanently deletes files scheduled for deletion and unreferenced
+    .parquet files under the data path (subdirectories included) older than
+    delete_older_than (default 2 days). Unreferenced files include live data
+    of any other catalog or tool sharing the data path. Expired snapshots and
+    deleted files cannot be recovered.
+
+    Asks for confirmation on a terminal unless --yes is given; without
+    --yes and with stdin not a terminal (piped or redirected), refuses with
+    a usage error. Use 'compact' for non-destructive compaction.
+    """
+    if not yes:
+        if not _stdin_is_tty():
+            raise click.UsageError(
+                "Refusing to run checkpoint without --yes: stdin is not a terminal, "
+                "so the confirmation prompt cannot be answered interactively."
+            )
+        click.confirm(_CHECKPOINT_PROMPT, abort=True)
     cat = _open_catalog(ctx)
     try:
-        from pyducklake.catalog import escape_string_literal
+        from pyducklake.maintenance import _checkpoint_catalog  # pyright: ignore[reportPrivateUsage]
 
-        cat_name = escape_string_literal(cat.name)
-        cat.connection.execute(f"CALL ducklake_merge_adjacent_files('{cat_name}')")
+        _checkpoint_catalog(cat)
         click.echo("Checkpoint complete.")
     finally:
         cat.close()

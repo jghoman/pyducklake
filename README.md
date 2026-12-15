@@ -123,11 +123,11 @@ pyducklake follows pyiceberg's API patterns where they make sense, but takes adv
 | **Table maintenance** | Compact, expire snapshots, rewrite files, cleanup, checkpoint | Expire snapshots (limited) |
 | **Views** | Full CRUD + scannable `View` class | Not implemented |
 | **Metadata compaction** | Not needed (SQL database) | Not implemented (long-standing request) |
-| **Memory management** | DuckDB handles spilling to disk | Can OOM on large scans |
+| **Memory management** | DuckDB can spill joins, aggregations and sorts to disk within its memory limit; a plain scan has nothing to spill, and Arrow results handed to Python are outside that limit. `to_arrow()`, `to_pandas()`, `to_polars()`, `to_ray()` and `to_arrow_dataset()` hold the full result in memory; `to_arrow_batch_reader()` returns it in batches | Can OOM on large scans |
 | **Concurrency** | Serializable isolation via database transactions | Optimistic concurrency (no retry) |
 | **External file registration** | `add_files()` with `allow_missing`/`ignore_extra_columns` | `add_files()` |
 | **Inspect API** | Snapshots, files, history, partitions | Snapshots, files, manifests, entries, refs, partitions |
-| **PyArrow Dataset interface** | `table.to_arrow_dataset()` | Not implemented (long-standing request) |
+| **PyArrow Dataset interface** | `table.to_arrow_dataset()` (in-memory) | Not implemented (long-standing request) |
 | **CLI** | 13 commands with text/JSON output | Full CLI |
 | **Zero-infrastructure quickstart** | Yes (DuckDB file) | Requires catalog service |
 | **Package size** | ~3 deps (duckdb, pyarrow, click) | ~200MB with PyArrow + optional deps |
@@ -227,15 +227,19 @@ scan.to_arrow()                # pyarrow.Table
 scan.to_pandas()               # pandas.DataFrame
 scan.to_polars()               # polars.DataFrame
 scan.to_duckdb()               # duckdb.DuckDBPyRelation
-scan.to_arrow_batch_reader()   # pa.RecordBatchReader (streaming)
-scan.to_arrow_dataset()        # pyarrow.dataset.Dataset (engine interop)
+scan.to_arrow_batch_reader()   # pa.RecordBatchReader (batches, single pass)
+scan.to_arrow_dataset()        # pyarrow.dataset.Dataset (in memory, engine interop)
 scan.count()                   # int
 
 # Filtering, projection, limit
 table.scan("price > 10.0").select("name", "price").with_limit(100).to_arrow()
 ```
 
-The `to_arrow_dataset()` method returns a standard PyArrow Dataset, enabling interop with DuckDB, Polars, DataFusion, Dask, and any other engine that consumes the PyArrow dataset API.
+The `to_arrow_dataset()` method returns a standard PyArrow Dataset, enabling interop with DuckDB, Polars, DataFusion, Dask, and any other engine that consumes the PyArrow dataset API. The dataset is built from the full scan result, read into memory when the method is called: it can be scanned repeatedly and is unaffected by later writes, but memory use is proportional to the result size.
+
+For results that do not fit in memory, use `to_arrow_batch_reader(batch_size=...)`. It returns the result in batches and does not hold the whole result at once; peak memory depends on the batch size and on the platform's allocator. On macOS, large batches of long strings can leave process memory high, and a smaller `batch_size` (e.g. 122880) avoids it. The reader is single-pass and runs on the catalog's DuckDB connection: any other statement on that connection (through the catalog or its tables) before the reader is exhausted ends the stream early, with no error, so consume it fully first.
+
+For a lazy, re-scannable source, `scan.to_duckdb()` returns a DuckDB relation that re-executes on each consumption and can be passed to anything that accepts an Arrow PyCapsule stream (e.g. `polars.DataFrame(rel)`, `pyarrow.table(rel)`) or queried by DuckDB on the catalog connection. Each execution reads the latest snapshot unless the scan pins one (`with_snapshot()` / `with_timestamp()`), and it has the same connection caveat as the batch reader.
 
 ### Writing Data
 
@@ -389,14 +393,20 @@ changes.update_preimages()  # pre-update row state
 changes.update_postimages() # post-update row state
 changes.summary()           # {"insert": 5, "delete": 2, ...}
 
-# Correlate update pre/post images by row ID
+# One (old, new) pair per update, ordered by snapshot_id, then rowid.
+# A row updated in three snapshots yields three pairs. Only complete pairs
+# are returned: with the filter above, an update that changes status keeps
+# only one image, so it is left out here and stays in update_preimages() or
+# update_postimages().
 for old_row, new_row in changes.updates():
-    print(f"Changed {old_row['name']} -> {new_row['name']}")
+    print(f"Row {new_row['id']}: {old_row['status']} -> {new_row['status']}")
 
 # Convenience methods for insert-only or delete-only queries
 inserted = table.table_insertions(start_snapshot=2)
 deleted = table.table_deletions(start_snapshot=2)
 ```
+
+`updates()` and DuckLake maintenance: after inlined data is flushed (`ducklake_flush_inlined_data`, `CHECKPOINT`) or files are compacted (`ducklake_merge_adjacent_files`), DuckLake's change feed can misreport earlier updates. When it reports more than one image for a row in one snapshot, `updates()` raises `ValueError`; narrow the range to exclude that snapshot or read the raw changes with `to_arrow()`. Other misreports keep one pre- and one post-image per row and cannot be detected: a pair whose two images are identical in place of the real change, an update reported as a delete plus an insert (missing from `updates()`), and, for a range starting after the maintenance, a delete from a snapshot outside the range. `ducklake_rewrite_data_files` also reports a pair with identical images for every row it moves. A consumer that needs every change across maintenance operations must read all change types from `to_arrow()`.
 
 See [`examples/time_travel/`](examples/time_travel/) and [`examples/table_replication/`](examples/table_replication/) for CDC examples.
 
@@ -430,8 +440,17 @@ maint.expire_snapshots(versions=5) # keep last 5 snapshots
 maint.rewrite_data_files()         # rewrite files with current sort order
 maint.cleanup_files()              # remove unreferenced files
 maint.delete_orphaned_files()      # remove orphaned files
-maint.checkpoint()                 # full maintenance pass
+maint.checkpoint()                 # full catalog-wide pass (see below)
 ```
+
+`checkpoint()` and the `pyducklake checkpoint` CLI command run DuckLake's `CHECKPOINT` on the whole catalog, not just one table. The steps are: flush inlined data, expire snapshots, merge adjacent files, rewrite data files, clean up old files, delete orphaned files. A table with the per-table option `auto_compact` set to false skips the flush, merge and rewrite steps. The CLI command asks for confirmation on a terminal unless given `--yes`; without `--yes` and with stdin not a terminal (piped or redirected, e.g. `printf 'y\n' |`), it refuses with a usage error (exit code 2). The pass is destructive:
+
+- Snapshots older than the catalog option `expire_older_than` are expired, so time travel to them stops working. This step is skipped when the option is unset.
+- Files scheduled for deletion, and unreferenced `.parquet` files under the data path (subdirectories included), are permanently deleted once older than `delete_older_than`. When unset, that is 2 days.
+- **Shared data path:** "unreferenced" means not referenced by *this* catalog. The live data files of another DuckLake catalog using the same data path, and other tools' `.parquet` files there, are deleted too. Give each catalog its own data path.
+- **`delete_older_than` set too low:** a file written by a transaction that has not committed yet, or still being read by an open reader, can be deleted. Keep it longer than the longest write transaction and the longest read.
+
+Set the options with `catalog.set_option(...)`. `compact()` (CLI `compact`) is the non-destructive alternative.
 
 See [`examples/maintenance/`](examples/maintenance/).
 

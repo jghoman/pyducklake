@@ -23,6 +23,8 @@ from pyducklake.expressions import (
     Not,
     Or,
 )
+from pyducklake.partitioning import IDENTITY, PartitionField, PartitionSpec
+from pyducklake.sorting import SortField, SortOrder
 from pyducklake.transaction import _connection_in_transaction
 from pyducklake.types import (
     IntegerType,
@@ -441,6 +443,117 @@ class TestUpsertInvariants:
         expected_total = len(set(seed_ids) | set(upsert_ids))
         assert table.scan().count() == expected_total
 
+    @given(data=st.data())
+    @settings(max_examples=20, deadline=None)
+    def test_upsert_independent_of_source_column_order(self, data: st.DataObject) -> None:
+        """Upserting any column permutation of the source yields the same rows (#114)."""
+        string_cols = ["a", "b", "c"]
+        schema = Schema(
+            NestedField(field_id=1, name="id", field_type=IntegerType(), required=True),
+            *(NestedField(field_id=i + 2, name=n, field_type=StringType()) for i, n in enumerate(string_cols)),
+        )
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", schema)
+
+        n_seed = data.draw(st.integers(min_value=1, max_value=10))
+        seed_ids = _unique_ids(data, n_seed)
+        expected: dict[int, dict[str, object]] = {
+            i: {"id": i, **{c: f"seed-{c}-{i}" for c in string_cols}} for i in seed_ids
+        }
+        table.append(pa.Table.from_pylist(list(expected.values()), schema=schema.as_arrow()))
+
+        # At least one key matches a seeded row, so the UPDATE leg always runs;
+        # new keys exercise the INSERT leg.
+        updated_ids = data.draw(st.lists(st.sampled_from(seed_ids), min_size=1, max_size=n_seed, unique=True))
+        inserted_ids = data.draw(
+            st.lists(
+                st.integers(min_value=-(2**31), max_value=2**31 - 1).filter(lambda i: i not in expected),
+                max_size=10,
+                unique=True,
+            )
+        )
+        upsert_rows = [{"id": i, **{c: f"new-{c}-{i}" for c in string_cols}} for i in updated_ids + inserted_ids]
+        columns = ["id", *string_cols]
+        order = data.draw(st.permutations(columns).filter(lambda p: list(p) != columns))
+        src = pa.Table.from_pylist(upsert_rows, schema=schema.as_arrow()).select(order)
+
+        table.upsert(src, join_cols=["id"])
+
+        expected.update({r["id"]: r for r in upsert_rows})  # type: ignore[misc]
+        actual = {r["id"]: r for r in table.scan().to_arrow().to_pylist()}
+        assert actual == expected
+
+
+# ---------------------------------------------------------------------------
+# Property: CDC update pairs replay the update history
+# ---------------------------------------------------------------------------
+
+
+class TestCdcUpdatePairs:
+    @given(data=st.data())
+    @settings(max_examples=25, deadline=None)
+    def test_update_pairs_replay_model(self, data: st.DataObject) -> None:
+        """Applying each (old, new) pair in order reproduces every intermediate and the final state."""
+        cat, _ = _fresh_catalog()
+        if data.draw(st.booleans(), label="parquet"):
+            cat.set_option("data_inlining_row_limit", "0")
+        table = cat.create_table("t", _TEST_SCHEMA)
+        n_rows = data.draw(st.integers(min_value=1, max_value=5), label="n_rows")
+        model: dict[int, tuple[str, int]] = {i: (f"n{i}", i) for i in range(n_rows)}
+        table.append(
+            pa.table(
+                {
+                    "id": pa.array(list(model), type=pa.int32()),
+                    "name": pa.array([v[0] for v in model.values()], type=pa.string()),
+                    "value": pa.array([v[1] for v in model.values()], type=pa.int32()),
+                }
+            )
+        )
+        start = table.current_snapshot()
+        assert start is not None
+
+        expected_pairs: list[tuple[int, tuple[str, int], tuple[str, int]]] = []
+        n_ops = data.draw(st.integers(min_value=1, max_value=6), label="n_ops")
+        for op in range(n_ops):
+            ids = data.draw(
+                st.lists(st.integers(min_value=0, max_value=n_rows - 1), min_size=1, max_size=n_rows, unique=True),
+                label=f"ids_{op}",
+            )
+            new_values = data.draw(
+                st.lists(st.integers(min_value=0, max_value=3), min_size=len(ids), max_size=len(ids)),
+                label=f"values_{op}",
+            )
+            for i, v in sorted(zip(ids, new_values, strict=True)):
+                new = (f"op{op}", v)
+                expected_pairs.append((i, model[i], new))
+                model[i] = new
+            table.upsert(
+                pa.table(
+                    {
+                        "id": pa.array(ids, type=pa.int32()),
+                        "name": pa.array([f"op{op}"] * len(ids), type=pa.string()),
+                        "value": pa.array(new_values, type=pa.int32()),
+                    }
+                ),
+                join_cols=["id"],
+            )
+
+        pairs = table.table_changes(start.snapshot_id + 1).updates()
+
+        # Rows were appended in id order, so rowid order equals id order within each snapshot.
+        assert [(new["id"], (old["name"], old["value"]), (new["name"], new["value"])) for old, new in pairs] == (
+            expected_pairs
+        )
+        replay: dict[int, tuple[str, int]] = {i: (f"n{i}", i) for i in range(n_rows)}
+        for old, new in pairs:
+            assert old["id"] == new["id"]
+            assert (old["snapshot_id"], old["rowid"]) == (new["snapshot_id"], new["rowid"])
+            assert replay[old["id"]] == (old["name"], old["value"])
+            replay[new["id"]] = (new["name"], new["value"])
+        assert replay == model
+        final = table.scan().to_arrow()
+        assert {r["id"]: (r["name"], r["value"]) for r in final.to_pylist()} == model
+
 
 # ---------------------------------------------------------------------------
 # Property: time travel returns old data
@@ -522,6 +635,65 @@ class TestRollback:
 
 
 # ---------------------------------------------------------------------------
+# Property: checkpoint preserves current table contents
+# ---------------------------------------------------------------------------
+
+
+class TestCheckpointPreservesContents:
+    @given(data=st.data())
+    @settings(max_examples=10, deadline=None)
+    def test_checkpoint_preserves_rows(self, data: st.DataObject) -> None:
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+        n_appends = data.draw(st.integers(min_value=1, max_value=4))
+        for _ in range(n_appends):
+            table.append(data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=0, max_rows=30)))
+        threshold = data.draw(st.integers(min_value=-(2**31), max_value=2**31 - 1))
+        table.delete(f'"value" > {threshold}')
+
+        def _rows() -> list[tuple[object, ...]]:
+            result = table.scan().to_arrow()
+            return sorted(
+                zip(*(result.column(c).to_pylist() for c in ("id", "name", "value")), strict=True),
+                key=repr,
+            )
+
+        before = _rows()
+        table.maintenance().checkpoint()
+        assert _rows() == before
+
+
+# ---------------------------------------------------------------------------
+# Property: to_arrow_dataset() is pinned at call time and re-scannable
+# ---------------------------------------------------------------------------
+
+
+class TestArrowDatasetSnapshot:
+    @given(data=st.data())
+    @settings(max_examples=15)
+    def test_dataset_matches_scan_and_ignores_later_writes(self, data: st.DataObject) -> None:
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+        df1 = data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=0, max_rows=30))
+        table.append(df1)
+        threshold = data.draw(st.integers(min_value=-(2**31), max_value=2**31 - 1))
+        scan = table.scan().filter(GreaterThan("value", threshold))
+        expected = scan.to_arrow().sort_by("id")
+
+        dataset = scan.to_arrow_dataset()
+        full = table.to_arrow_dataset()
+
+        df2 = data.draw(arrow_tables_for_schema(_TEST_ARROW_SCHEMA, min_rows=1, max_rows=30))
+        table.append(df2)
+        table.delete(AlwaysTrue())
+
+        for _ in range(2):
+            assert dataset.count_rows() == expected.num_rows
+            assert dataset.to_table().sort_by("id").equals(expected)
+            assert full.count_rows() == df1.num_rows
+
+
+# ---------------------------------------------------------------------------
 # Property: schema evolution — add column preserves data
 # ---------------------------------------------------------------------------
 
@@ -544,6 +716,122 @@ class TestSchemaEvolution:
         result_sorted = result.sort_by("id")
         df_sorted = df.sort_by("id")
         assert result_sorted.column("id").to_pylist() == df_sorted.column("id").to_pylist()
+
+
+# ---------------------------------------------------------------------------
+# Property: spec / sort-order builders commit what a simple model predicts
+# ---------------------------------------------------------------------------
+
+# A builder call: ("clear", None) or ("add", column).
+_BuilderCall = tuple[str, str | None]
+
+_builder_calls: st.SearchStrategy[list[_BuilderCall]] = st.lists(
+    st.one_of(
+        st.just(("clear", None)),
+        st.tuples(st.just("add"), st.sampled_from(["id", "name", "value"])),
+    ),
+    max_size=6,
+)
+
+
+def _model_builder(initial: list[str], calls: list[_BuilderCall]) -> list[str]:
+    """Final committed columns: clear() discards pending fields, the last state wins,
+    and a builder with no calls leaves the table unchanged."""
+    pending: list[str] = []
+    cleared = False
+    for op, column in calls:
+        if op == "clear":
+            pending = []
+            cleared = True
+        else:
+            assert column is not None
+            pending.append(column)
+    if pending or cleared:
+        return pending
+    return initial
+
+
+def _initial_columns() -> st.SearchStrategy[list[str]]:
+    return st.lists(st.sampled_from(["id", "name", "value"]), max_size=2, unique=True)
+
+
+class TestSpecBuilderModel:
+    @given(initial=_initial_columns(), calls=_builder_calls)
+    @settings(max_examples=30, deadline=None)
+    def test_update_spec_matches_model(self, initial: list[str], calls: list[_BuilderCall]) -> None:
+        expected = _model_builder(initial, calls)
+
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+        if initial:
+            init_builder = table.update_spec()
+            for column in initial:
+                init_builder.add_field(column)
+            init_builder.commit()
+
+        builder = table.update_spec()
+        for op, column in calls:
+            if op == "clear":
+                builder.clear()
+            else:
+                assert column is not None
+                builder.add_field(column)
+        builder.commit()
+
+        assert table.spec == PartitionSpec(*(PartitionField(c, IDENTITY) for c in expected))
+
+    @pytest.mark.duckdb15
+    @given(initial=_initial_columns(), calls=_builder_calls)
+    @settings(max_examples=30, deadline=None)
+    def test_update_sort_order_matches_model(self, initial: list[str], calls: list[_BuilderCall]) -> None:
+        expected = _model_builder(initial, calls)
+
+        cat, _ = _fresh_catalog()
+        table = cat.create_table("t", _TEST_SCHEMA)
+        if initial:
+            init_builder = table.update_sort_order()
+            for column in initial:
+                init_builder.add_field(column)
+            init_builder.commit()
+
+        builder = table.update_sort_order()
+        for op, column in calls:
+            if op == "clear":
+                builder.clear()
+            else:
+                assert column is not None
+                builder.add_field(column)
+        builder.commit()
+
+        assert table.sort_order == SortOrder(fields=tuple(SortField(c) for c in expected))
+
+
+# ---------------------------------------------------------------------------
+# Property: Schema field lookups reject bool and other non-str/int arguments
+# ---------------------------------------------------------------------------
+
+
+class TestSchemaFindFieldArgumentType:
+    @given(
+        value=st.one_of(
+            st.booleans(),
+            st.none(),
+            st.floats(allow_nan=False),
+            st.binary(),
+            st.lists(st.integers(min_value=0, max_value=3), max_size=3),
+        )
+    )
+    @settings(max_examples=50)
+    def test_non_str_or_bool_argument_raises_type_error(self, value: object) -> None:
+        # Field ids 0 and 1 exist, so a bool silently coerced to an id would match.
+        schema = Schema(
+            NestedField(field_id=0, name="zero", field_type=IntegerType()),
+            NestedField(field_id=1, name="one", field_type=StringType()),
+        )
+        with pytest.raises(TypeError, match="must be str or int, got"):
+            schema.find_field(value)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="must be int, got"):
+            schema.find_column_name(value)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------

@@ -6,6 +6,7 @@ import os
 import tempfile
 
 import pyarrow as pa
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -308,6 +309,34 @@ class TestSchemaEvolution:
         result_sorted = result.sort_by("id")
         df_sorted = df.sort_by("id")
         assert result_sorted.column("id").to_pylist() == df_sorted.column("id").to_pylist()
+
+
+# ---------------------------------------------------------------------------
+# Property: Schema field lookups reject bool and other non-str/int arguments
+# ---------------------------------------------------------------------------
+
+
+class TestSchemaFindFieldArgumentType:
+    @given(
+        value=st.one_of(
+            st.booleans(),
+            st.none(),
+            st.floats(allow_nan=False),
+            st.binary(),
+            st.lists(st.integers(min_value=0, max_value=3), max_size=3),
+        )
+    )
+    @settings(max_examples=50)
+    def test_non_str_or_bool_argument_raises_type_error(self, value: object) -> None:
+        # Field ids 0 and 1 exist, so a bool silently coerced to an id would match.
+        schema = Schema(
+            NestedField(field_id=0, name="zero", field_type=IntegerType()),
+            NestedField(field_id=1, name="one", field_type=StringType()),
+        )
+        with pytest.raises(TypeError, match="must be str or int, got"):
+            schema.find_field(value)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="must be int, got"):
+            schema.find_column_name(value)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------

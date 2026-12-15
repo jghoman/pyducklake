@@ -137,6 +137,27 @@ class TestFindField:
         with pytest.raises(ValueError, match="not found"):
             s.find_field(999)
 
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_bool_raises_type_error(self, flag: bool) -> None:
+        """bool is an int subclass; it must not be treated as field_id 1 or 0."""
+        s = Schema(
+            NestedField(field_id=0, name="zero", field_type=IntegerType()),
+            _id_field(),
+        )
+        with pytest.raises(TypeError, match="bool"):
+            s.find_field(flag)
+
+    @pytest.mark.parametrize("value", [1.0, None, b"id", ["id"]])
+    def test_non_str_non_int_raises_type_error(self, value: object) -> None:
+        s = Schema(_id_field())
+        with pytest.raises(TypeError, match="str or int"):
+            s.find_field(value)  # type: ignore[arg-type]
+
+    def test_find_type_bool_raises_type_error(self) -> None:
+        s = Schema(_id_field())
+        with pytest.raises(TypeError, match="bool"):
+            s.find_type(True)
+
 
 # ---------------------------------------------------------------------------
 # find_type
@@ -166,6 +187,22 @@ class TestFindColumnName:
     def test_returns_none_for_unknown(self) -> None:
         s = Schema(_id_field())
         assert s.find_column_name(999) is None
+
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_bool_raises_type_error(self, flag: bool) -> None:
+        """bool is an int subclass; it must not be treated as field_id 1 or 0."""
+        s = Schema(
+            NestedField(field_id=0, name="zero", field_type=IntegerType()),
+            _id_field(),
+        )
+        with pytest.raises(TypeError, match="must be int, got bool"):
+            s.find_column_name(flag)
+
+    @pytest.mark.parametrize("value", [1.0, None, "id", ["id"]])
+    def test_non_int_raises_type_error(self, value: object) -> None:
+        s = Schema(_id_field())
+        with pytest.raises(TypeError, match="must be int, got"):
+            s.find_column_name(value)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------

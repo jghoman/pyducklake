@@ -397,6 +397,33 @@ def test_cli_expire_snapshots_actual(runner: CliRunner, meta_db: str, data_dir: 
         assert cat.load_table("exp_tbl").snapshots() == before[-2:]
 
 
+def test_cli_expire_snapshots_older_than_dry_run(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema
+) -> None:
+    """--older-than --dry-run reports catalog snapshot count and makes no changes."""
+    cat = _create_catalog(meta_db, data_dir)
+    tbl = cat.create_table("exp_tbl", simple_schema)
+    tbl.append(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int32()),
+                "name": pa.array(["alice"], type=pa.string()),
+            }
+        )
+    )
+    before = tbl.snapshots()
+    cat.close()
+
+    args = _base_args(meta_db, data_dir) + ["expire-snapshots", "exp_tbl", "--older-than", "2099-01-01", "--dry-run"]
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 0
+    assert f"has {len(before)} snapshot(s)." in result.output
+    assert "Would expire snapshots older than 2099-01-01." in result.output
+    assert "Dry run" in result.output
+    with _create_catalog(meta_db, data_dir) as cat:
+        assert cat.load_table("exp_tbl").snapshots() == before
+
+
 @pytest.mark.parametrize("extra", [[], ["--dry-run"]])
 @pytest.mark.parametrize("versions", ["0", "-1"])
 def test_cli_expire_snapshots_invalid_versions(

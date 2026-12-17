@@ -317,7 +317,7 @@ def expire_snapshots(
                 click.echo(f"Catalog {cat.name} has {len(to_expire) + keep} snapshot(s).")
                 click.echo(f"Would expire {len(to_expire)} snapshot(s) (keeping {keep}).")
             else:
-                click.echo(f"Catalog {cat.name} has {len(tbl.snapshots())} snapshot(s).")
+                click.echo(f"Catalog {cat.name} has {len(cat.snapshot_ids())} snapshot(s).")
                 if older_than is not None:
                     click.echo(f"Would expire snapshots older than {older_than}.")
             click.echo("Dry run — no changes made.")

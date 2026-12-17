@@ -640,6 +640,15 @@ class Catalog:
         result: pa.Table = self._conn.sql(f"SELECT * FROM {cat}.options()").to_arrow_table()
         return result
 
+    def snapshot_ids(self) -> list[int]:
+        """List all catalog-level snapshot IDs in ascending order."""
+        meta_schema = quote_identifier(f"__ducklake_metadata_{self._name}")
+        try:
+            rows = self.fetchall(f"SELECT snapshot_id FROM {meta_schema}.ducklake_snapshot ORDER BY snapshot_id")
+        except (duckdb.CatalogException, duckdb.BinderException):
+            return []
+        return [int(row[0]) for row in rows]
+
     # -- Transaction ---------------------------------------------------------
 
     def begin_transaction(self) -> Transaction:

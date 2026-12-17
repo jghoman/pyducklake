@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import operator
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, SupportsIndex
 
 if TYPE_CHECKING:
     from pyducklake.catalog import Catalog
@@ -12,6 +13,7 @@ if TYPE_CHECKING:
 __all__ = ["MaintenanceTable"]
 
 _TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}:\d{2}(\.\d+)?)?$")
+_EXPIRE_SNAPSHOT_BATCH_SIZE = 2000
 
 
 def validate_older_than(value: str) -> None:
@@ -22,18 +24,15 @@ def validate_older_than(value: str) -> None:
 
 def snapshot_retention(catalog: Catalog, versions: object) -> tuple[list[int], int]:
     """Return the snapshot IDs to expire and the number kept, for execution and CLI previews."""
-    from pyducklake.catalog import quote_identifier
-
-    if isinstance(versions, bool) or not isinstance(versions, int):
+    if isinstance(versions, bool) or not isinstance(versions, SupportsIndex):
         raise TypeError("versions must be an integer")
-    if versions < 1:
+    keep_count = operator.index(versions)
+    if keep_count < 1:
         raise ValueError("versions must be at least 1")
 
     # DuckLake takes IDs to expire. Earlier expirations can leave gaps in the sequence.
-    name = quote_identifier(catalog.name)
-    rows = catalog.fetchall(f"SELECT snapshot_id FROM {name}.snapshots() ORDER BY snapshot_id")
-    ids = [int(row[0]) for row in rows]
-    return ids[:-versions], min(len(ids), versions)
+    ids = catalog.snapshot_ids()
+    return ids[:-keep_count], min(len(ids), keep_count)
 
 
 class MaintenanceTable:
@@ -99,6 +98,11 @@ class MaintenanceTable:
     ) -> None:
         """Remove old snapshots across the entire catalog.
 
+        With ``versions``, snapshot IDs are read first and expired in ascending
+        batches. A concurrent commit between the read and expire only keeps
+        extra snapshots, while a concurrent expiration of the same IDs can
+        cause the call to fail.
+
         Args:
             older_than: Timestamp string (``'YYYY-MM-DD HH:MM:SS'``).
             versions: Keep the newest N snapshots. Must be a positive integer.
@@ -118,10 +122,11 @@ class MaintenanceTable:
 
         if versions is not None:
             to_expire, _ = snapshot_retention(self._table.catalog, versions)
-            if to_expire:
+            for i in range(0, len(to_expire), _EXPIRE_SNAPSHOT_BATCH_SIZE):
+                batch = to_expire[i : i + _EXPIRE_SNAPSHOT_BATCH_SIZE]
                 conn.execute(
                     "CALL ducklake_expire_snapshots(?, versions := ?::UBIGINT[], dry_run := ?)",
-                    [catalog_name, to_expire, dry_run],
+                    [catalog_name, batch, dry_run],
                 )
             return
 

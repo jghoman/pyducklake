@@ -193,18 +193,18 @@ def test_compact_command(runner: CliRunner, meta_db: str, data_dir: str, simple_
 
 
 def test_expire_snapshots_dry_run(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:
-    """Dry run outputs info."""
+    """A retention count larger than the history keeps every existing snapshot."""
     cat = _create_catalog(meta_db, data_dir)
-    cat.create_table("users", simple_schema)
+    total = len(cat.create_table("users", simple_schema).snapshots())
     cat.close()
 
     result = runner.invoke(
         cli,
-        _base_args(meta_db, data_dir) + ["expire-snapshots", "users", "--dry-run", "--versions", "1"],
+        _base_args(meta_db, data_dir) + ["expire-snapshots", "users", "--dry-run", "--versions", str(total + 1)],
     )
     assert result.exit_code == 0
     assert "Dry run" in result.output
-    assert "snapshot" in result.output.lower()
+    assert f"Would expire 0 snapshot(s) (keeping {total})." in result.output
 
 
 def _setup_checkpoint_catalog(meta_db: str, data_dir: str, schema: Schema) -> Path:
@@ -362,7 +362,7 @@ def test_json_output(runner: CliRunner, meta_db: str, data_dir: str, simple_sche
 
 
 def test_cli_expire_snapshots_actual(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:
-    """expire-snapshots without --dry-run actually runs."""
+    """The dry run predicts how many snapshots the real command expires."""
     cat = _create_catalog(meta_db, data_dir)
     tbl = cat.create_table("exp_tbl", simple_schema)
     df = pa.table(
@@ -380,14 +380,67 @@ def test_cli_expire_snapshots_actual(runner: CliRunner, meta_db: str, data_dir: 
             }
         )
     )
+    before = tbl.snapshots()
     cat.close()
 
-    result = runner.invoke(
-        cli,
-        _base_args(meta_db, data_dir) + ["expire-snapshots", "exp_tbl", "--versions", "1"],
-    )
+    args = _base_args(meta_db, data_dir) + ["expire-snapshots", "exp_tbl", "--versions", "2"]
+    preview = runner.invoke(cli, [*args, "--dry-run"])
+    assert preview.exit_code == 0
+    assert f"Would expire {len(before) - 2} snapshot(s) (keeping 2)." in preview.output
+    with _create_catalog(meta_db, data_dir) as cat:
+        assert cat.load_table("exp_tbl").snapshots() == before
+
+    result = runner.invoke(cli, args)
     assert result.exit_code == 0
     assert "Expired" in result.output
+    with _create_catalog(meta_db, data_dir) as cat:
+        assert cat.load_table("exp_tbl").snapshots() == before[-2:]
+
+
+def test_cli_expire_snapshots_older_than_dry_run(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema
+) -> None:
+    """--older-than --dry-run reports catalog snapshot count and makes no changes."""
+    cat = _create_catalog(meta_db, data_dir)
+    tbl = cat.create_table("exp_tbl", simple_schema)
+    tbl.append(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int32()),
+                "name": pa.array(["alice"], type=pa.string()),
+            }
+        )
+    )
+    before = tbl.snapshots()
+    cat.close()
+
+    args = _base_args(meta_db, data_dir) + ["expire-snapshots", "exp_tbl", "--older-than", "2099-01-01", "--dry-run"]
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 0
+    assert f"has {len(before)} snapshot(s)." in result.output
+    assert "Would expire snapshots older than 2099-01-01." in result.output
+    assert "Dry run" in result.output
+    with _create_catalog(meta_db, data_dir) as cat:
+        assert cat.load_table("exp_tbl").snapshots() == before
+
+
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+@pytest.mark.parametrize("versions", ["0", "-1"])
+def test_cli_expire_snapshots_invalid_versions(
+    runner: CliRunner, meta_db: str, data_dir: str, versions: str, extra: list[str]
+) -> None:
+    args = ["expire-snapshots", "users", "--versions", versions, *extra]
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + args)
+    assert result.exit_code == 2
+    assert "--versions" in result.output
+    assert not os.path.exists(meta_db)
+
+
+def test_cli_expire_snapshots_missing_table(runner: CliRunner, meta_db: str, data_dir: str) -> None:
+    args = ["expire-snapshots", "missing", "--versions", "1"]
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + args)
+    assert result.exit_code == 2
+    assert "table 'missing' does not exist" in result.output
 
 
 @pytest.mark.parametrize("dry_run", [False, True])

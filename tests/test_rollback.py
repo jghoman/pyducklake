@@ -218,6 +218,14 @@ def _head(table: Table) -> int:
     return snap.snapshot_id
 
 
+def _expire_one(table: Table, snapshot_id: int) -> None:
+    """Expire a specific ID while preserving older rollback targets."""
+    table.catalog.connection.execute(
+        "CALL ducklake_expire_snapshots(?, versions := [?::UBIGINT])", [table.catalog.name, snapshot_id]
+    )
+    assert snapshot_id not in {s.snapshot_id for s in table.snapshots()}
+
+
 def test_rollback_preserves_duplicates_and_nulls(table: Table) -> None:
     """Rolled-back contents equal the target's, row for row."""
     table.append(_make_df([1, 2, 2, 3], ["a", "b", "b", None]))  # type: ignore[list-item]
@@ -326,7 +334,7 @@ def test_rollback_after_intermediate_snapshot_expired(catalog: Catalog, table: T
     middle = _head(table)
     other = catalog.create_table("other", Schema(NestedField(field_id=1, name="x", field_type=IntegerType())))
     other.append(pa.table({"x": pa.array([1], type=pa.int32())}))
-    table.maintenance().expire_snapshots(versions=middle)
+    _expire_one(table, middle)
     before = len(table.snapshots())
 
     table.rollback_to_snapshot(target)
@@ -355,7 +363,7 @@ def test_rollback_after_maintenance(table: Table, maintenance: str) -> None:
     elif maintenance == "rewrite_data_files":
         table.maintenance().rewrite_data_files()
     else:
-        table.maintenance().expire_snapshots(versions=middle)
+        _expire_one(table, middle)
 
     table.rollback_to_snapshot(target)
 
@@ -756,7 +764,7 @@ def test_rollback_to_expired_snapshot_raises(table: Table) -> None:
     target = _head(table)
     table.append(_make_df([2], ["bob"]))
     table.append(_make_df([3], ["carol"]))
-    table.maintenance().expire_snapshots(versions=target)
+    _expire_one(table, target)
 
     with pytest.raises(ValueError, match="does not exist"):
         table.rollback_to_snapshot(target)

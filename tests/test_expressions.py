@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import duckdb
 import pytest
@@ -467,6 +468,7 @@ class TestTypedFilterValues:
         [
             datetime.time(12, 30, 1, 234567),
             datetime.time(9, 0, tzinfo=datetime.UTC),
+            datetime.time(9, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30))),
             b"binary data",
             bytearray(b"\x00'\xff"),
             b"",
@@ -481,6 +483,11 @@ class TestTypedFilterValues:
         sql = EqualTo("x", value).to_sql()
         with duckdb.connect() as conn:
             assert conn.execute(f"SELECT {sql} FROM (SELECT ? AS x)", [value]).fetchone() == (True,)
+
+    def test_time_with_date_dependent_timezone(self) -> None:
+        value = datetime.time(9, 0, tzinfo=ZoneInfo("America/New_York"))
+        with pytest.raises(ValueError, match="no fixed UTC offset"):
+            EqualTo("x", value).to_sql()
 
     def test_nonfinite_decimal(self) -> None:
         with pytest.raises(ValueError, match="finite"):

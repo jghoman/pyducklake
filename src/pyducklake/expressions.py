@@ -54,7 +54,10 @@ def _format_value(value: Any) -> str:
             raise ValueError("Expected a finite Decimal for SQL literal")
         return format(value, "f")
     if isinstance(value, datetime.time):
-        kind = "TIMETZ" if value.utcoffset() is not None else "TIME"
+        offset = value.utcoffset()
+        if value.tzinfo is not None and offset is None:
+            raise ValueError("time with a date-dependent timezone has no fixed UTC offset")
+        kind = "TIMETZ" if offset is not None else "TIME"
         return f"{kind} '{value.isoformat()}'"
     if isinstance(value, (bytes, bytearray)):
         return f"from_hex('{value.hex()}')"

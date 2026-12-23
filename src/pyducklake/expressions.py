@@ -7,8 +7,10 @@ Follows pyiceberg's expression pattern.
 from __future__ import annotations
 
 import datetime
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 __all__ = [
@@ -45,6 +47,20 @@ def _format_value(value: Any) -> str:
         return "NULL"
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"'{value}'::DOUBLE"
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("Expected a finite Decimal for SQL literal")
+        return format(value, "f")
+    if isinstance(value, datetime.time):
+        offset = value.utcoffset()
+        if value.tzinfo is not None and offset is None:
+            raise ValueError("time with a date-dependent timezone has no fixed UTC offset")
+        kind = "TIMETZ" if offset is not None else "TIME"
+        return f"{kind} '{value.isoformat()}'"
+    if isinstance(value, (bytes, bytearray)):
+        return f"from_hex('{value.hex()}')"
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, datetime.datetime):

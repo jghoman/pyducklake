@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import pyarrow as pa
@@ -56,8 +57,11 @@ def test_version(runner: CliRunner) -> None:
     # version command doesn't require --uri
     result = runner.invoke(cli, ["--uri", "dummy", "version"])
     assert result.exit_code == 0
+    from importlib.metadata import version
+
     from pyducklake import __version__
 
+    assert __version__ == version("pyducklake")
     assert __version__ in result.output
 
 
@@ -189,29 +193,144 @@ def test_compact_command(runner: CliRunner, meta_db: str, data_dir: str, simple_
 
 
 def test_expire_snapshots_dry_run(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:
-    """Dry run outputs info."""
+    """A retention count larger than the history keeps every existing snapshot."""
     cat = _create_catalog(meta_db, data_dir)
-    cat.create_table("users", simple_schema)
+    total = len(cat.create_table("users", simple_schema).snapshots())
     cat.close()
 
     result = runner.invoke(
         cli,
-        _base_args(meta_db, data_dir) + ["expire-snapshots", "users", "--dry-run", "--versions", "1"],
+        _base_args(meta_db, data_dir) + ["expire-snapshots", "users", "--dry-run", "--versions", str(total + 1)],
     )
     assert result.exit_code == 0
     assert "Dry run" in result.output
-    assert "snapshot" in result.output.lower()
+    assert f"Would expire 0 snapshot(s) (keeping {total})." in result.output
 
 
-def test_checkpoint_command(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:
-    """Checkpoint runs without error."""
+def _setup_checkpoint_catalog(meta_db: str, data_dir: str, schema: Schema) -> Path:
+    """Table with inlined rows (only a full checkpoint flushes them) plus a 30-day-old orphan."""
     cat = _create_catalog(meta_db, data_dir)
-    cat.create_table("users", simple_schema)
+    tbl = cat.create_table("users", schema)
+    tbl.append(pa.table({"id": pa.array([1, 2], type=pa.int32()), "name": pa.array(["a", "b"])}))
     cat.close()
+    orphan = Path(data_dir) / "orphan.parquet"
+    orphan.write_bytes(b"not referenced by the catalog")
+    mtime = time.time() - 30 * 86400
+    os.utime(orphan, (mtime, mtime))
+    return orphan
+
+
+def _checkpoint_state(meta_db: str, data_dir: str) -> tuple[int, list[tuple[object, ...]]]:
+    """(data file count, rows read from the data) for the users table."""
+    cat = _create_catalog(meta_db, data_dir)
+    try:
+        tbl = cat.load_table("users")
+        result = tbl.scan().to_arrow()
+        rows = sorted(zip(result.column("id").to_pylist(), result.column("name").to_pylist(), strict=True), key=repr)
+        return tbl.inspect().files().num_rows, rows
+    finally:
+        cat.close()
+
+
+def test_checkpoint_command_with_yes(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:
+    """--yes runs the full pass: flushes inlined data and deletes old orphans."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert "Checkpoint complete." in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (1, [(1, "a"), (2, "b")])
+    assert not orphan.exists()
+
+
+def test_checkpoint_command_without_yes_noninteractive_aborts(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema
+) -> None:
+    """No --yes and no input on stdin: usage error, nothing changed."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
 
     result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"])
+    assert result.exit_code == 2
+    assert "stdin is not a terminal" in result.output
+    assert "Checkpoint complete." not in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (0, [(1, "a"), (2, "b")])
+    assert orphan.exists()
+
+
+@pytest.mark.parametrize("answer", ["y\n", "yes\n"])
+def test_checkpoint_command_without_yes_redirected_affirmative_refused(
+    runner: CliRunner,
+    meta_db: str,
+    data_dir: str,
+    simple_schema: Schema,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+) -> None:
+    """An affirmative answer piped into non-TTY stdin is not a confirmation: usage error before the catalog opens."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+
+    def _no_open(ctx: object) -> object:
+        raise AssertionError("catalog opened before the non-TTY check")
+
+    with monkeypatch.context() as m:
+        m.setattr("pyducklake.cli._open_catalog", _no_open)
+        result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"], input=answer)
+    assert result.exit_code == 2, result.output
+    assert "Error: Refusing to run checkpoint without --yes: stdin is not a terminal" in result.output
+    assert "Continue?" not in result.output
+    assert "Checkpoint complete." not in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (0, [(1, "a"), (2, "b")])
+    assert orphan.exists()
+
+
+def _simulate_tty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CliRunner's stdin is never a TTY; pretend it is to exercise the interactive prompt."""
+    monkeypatch.setattr("pyducklake.cli._stdin_is_tty", lambda: True)
+
+
+def test_checkpoint_command_prompt_declined(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Answering "n" at the prompt on a terminal aborts without changes."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+    _simulate_tty(monkeypatch)
+
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"], input="n\n")
+    assert result.exit_code != 0
+    assert "permanently delete" in result.output
+    assert "Checkpoint complete." not in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (0, [(1, "a"), (2, "b")])
+    assert orphan.exists()
+
+
+def test_checkpoint_command_prompt_accepted(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Answering "y" at the prompt on a terminal runs the pass."""
+    orphan = _setup_checkpoint_catalog(meta_db, data_dir, simple_schema)
+    _simulate_tty(monkeypatch)
+
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + ["checkpoint"], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "Checkpoint complete." in result.output
+
+    assert _checkpoint_state(meta_db, data_dir) == (1, [(1, "a"), (2, "b")])
+    assert not orphan.exists()
+
+
+def test_checkpoint_command_help_describes_destructive_pass(runner: CliRunner) -> None:
+    result = runner.invoke(cli, ["--uri", "dummy", "checkpoint", "--help"])
     assert result.exit_code == 0
-    assert "Checkpoint complete" in result.output
+    text = " ".join(result.output.split())
+    assert "whole catalog" in text
+    assert "permanently deletes" in text
+    assert ".parquet" in text
+    assert "compact" in text
+    assert "--yes" in text
 
 
 def test_spec_command(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:
@@ -243,7 +362,7 @@ def test_json_output(runner: CliRunner, meta_db: str, data_dir: str, simple_sche
 
 
 def test_cli_expire_snapshots_actual(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:
-    """expire-snapshots without --dry-run actually runs."""
+    """The dry run predicts how many snapshots the real command expires."""
     cat = _create_catalog(meta_db, data_dir)
     tbl = cat.create_table("exp_tbl", simple_schema)
     df = pa.table(
@@ -261,14 +380,95 @@ def test_cli_expire_snapshots_actual(runner: CliRunner, meta_db: str, data_dir: 
             }
         )
     )
+    before = tbl.snapshots()
     cat.close()
 
-    result = runner.invoke(
-        cli,
-        _base_args(meta_db, data_dir) + ["expire-snapshots", "exp_tbl", "--versions", "1"],
-    )
+    args = _base_args(meta_db, data_dir) + ["expire-snapshots", "exp_tbl", "--versions", "2"]
+    preview = runner.invoke(cli, [*args, "--dry-run"])
+    assert preview.exit_code == 0
+    assert f"Would expire {len(before) - 2} snapshot(s) (keeping 2)." in preview.output
+    with _create_catalog(meta_db, data_dir) as cat:
+        assert cat.load_table("exp_tbl").snapshots() == before
+
+    result = runner.invoke(cli, args)
     assert result.exit_code == 0
     assert "Expired" in result.output
+    with _create_catalog(meta_db, data_dir) as cat:
+        assert cat.load_table("exp_tbl").snapshots() == before[-2:]
+
+
+def test_cli_expire_snapshots_older_than_dry_run(
+    runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema
+) -> None:
+    """--older-than --dry-run reports catalog snapshot count and makes no changes."""
+    cat = _create_catalog(meta_db, data_dir)
+    tbl = cat.create_table("exp_tbl", simple_schema)
+    tbl.append(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int32()),
+                "name": pa.array(["alice"], type=pa.string()),
+            }
+        )
+    )
+    before = tbl.snapshots()
+    cat.close()
+
+    args = _base_args(meta_db, data_dir) + ["expire-snapshots", "exp_tbl", "--older-than", "2099-01-01", "--dry-run"]
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 0
+    assert f"has {len(before)} snapshot(s)." in result.output
+    assert "Would expire snapshots older than 2099-01-01." in result.output
+    assert "Dry run" in result.output
+    with _create_catalog(meta_db, data_dir) as cat:
+        assert cat.load_table("exp_tbl").snapshots() == before
+
+
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+@pytest.mark.parametrize("versions", ["0", "-1"])
+def test_cli_expire_snapshots_invalid_versions(
+    runner: CliRunner, meta_db: str, data_dir: str, versions: str, extra: list[str]
+) -> None:
+    args = ["expire-snapshots", "users", "--versions", versions, *extra]
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + args)
+    assert result.exit_code == 2
+    assert "--versions" in result.output
+    assert not os.path.exists(meta_db)
+
+
+def test_cli_expire_snapshots_missing_table(runner: CliRunner, meta_db: str, data_dir: str) -> None:
+    args = ["expire-snapshots", "missing", "--versions", "1"]
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + args)
+    assert result.exit_code == 2
+    assert "table 'missing' does not exist" in result.output
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_cli_expire_snapshots_older_than_and_versions_exclusive(
+    runner: CliRunner, meta_db: str, data_dir: str, dry_run: bool
+) -> None:
+    """--older-than and --versions together is a usage error, raised before the catalog is opened."""
+    args = ["expire-snapshots", "users", "--older-than", "2020-01-01", "--versions", "5"]
+    if dry_run:
+        args.append("--dry-run")
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + args)
+    assert result.exit_code == 2
+    assert "--older-than and --versions are mutually exclusive" in result.output
+    assert not os.path.exists(meta_db)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_cli_expire_snapshots_invalid_older_than_usage_error(
+    runner: CliRunner, meta_db: str, data_dir: str, dry_run: bool
+) -> None:
+    """A malformed --older-than is a usage error, raised before the catalog is opened."""
+    args = ["expire-snapshots", "users", "--older-than", "garbage"]
+    if dry_run:
+        args.append("--dry-run")
+    result = runner.invoke(cli, _base_args(meta_db, data_dir) + args)
+    assert result.exit_code == 2
+    assert "Invalid older_than value: 'garbage'" in result.output
+    assert not os.path.exists(meta_db)
 
 
 def test_cli_list_tables_json(runner: CliRunner, meta_db: str, data_dir: str, simple_schema: Schema) -> None:

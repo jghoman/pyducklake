@@ -141,7 +141,7 @@ release bump *flags:
     fi
 
     # Bump version in pyproject.toml
-    sed -i '' "s/^version = \"${current}\"/version = \"${new}\"/" pyproject.toml
+    uv version --frozen "$new"
 
     # Sync so uv.lock picks up the new version
     uv sync

@@ -113,7 +113,9 @@ Connect to any supported metadata backend by changing the URI:
 | `pyducklake.cli` | Command-line interface |
 """
 
-__version__ = "0.1.0"
+from importlib.metadata import version as _package_version
+
+__version__ = _package_version("pyducklake")
 
 from pyducklake.catalog import Catalog
 from pyducklake.cdc import ChangeSet
@@ -126,6 +128,7 @@ from pyducklake.exceptions import (
     NoSuchTableError,
     NoSuchViewError,
     TableAlreadyExistsError,
+    TransactionAlreadyActiveError,
     ViewAlreadyExistsError,
 )
 from pyducklake.expressions import (
@@ -259,6 +262,7 @@ __all__ = [
     "View",
     "ViewAlreadyExistsError",
     "Transaction",
+    "TransactionAlreadyActiveError",
     "UpdateSchema",
     "UpdateSortOrder",
     "UpdateSpec",

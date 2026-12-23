@@ -94,9 +94,10 @@ _DUCKDB_TYPE_MAP: dict[str, DucklakeType] = {
 }
 
 _DECIMAL_RE = re.compile(r"^DECIMAL\((\d+),\s*(\d+)\)$", re.IGNORECASE)
-_STRUCT_RE = re.compile(r"^STRUCT\((.+)\)$", re.IGNORECASE)
-_MAP_RE = re.compile(r"^MAP\((.+)\)$", re.IGNORECASE)
-_LIST_RE = re.compile(r"^(.+)\[\]$")
+# DOTALL: quoted field names may contain newlines, which DuckDB prints verbatim.
+_STRUCT_RE = re.compile(r"^STRUCT\((.+)\)$", re.IGNORECASE | re.DOTALL)
+_MAP_RE = re.compile(r"^MAP\((.+)\)$", re.IGNORECASE | re.DOTALL)
+_LIST_RE = re.compile(r"^(.+)\[\]$", re.DOTALL)
 
 
 def _duckdb_type_to_ducklake(type_str: str, field_id_counter: list[int] | None = None) -> DucklakeType:
@@ -142,10 +143,12 @@ def _duckdb_type_to_ducklake(type_str: str, field_id_counter: list[int] | None =
         fields: list[NestedField] = []
         for fdef in field_defs:
             fdef = fdef.strip()
-            # "name TYPE" — split on first whitespace
-            space_idx = fdef.index(" ")
-            fname = fdef[:space_idx].strip().strip('"')
-            ftype_str = fdef[space_idx + 1 :].strip()
+            name_and_type = _split_top_level(fdef, separator=" ", maxsplit=1)
+            if len(name_and_type) != 2:
+                raise ValueError(f"Malformed STRUCT field: {fdef!r} in {type_str!r}")
+            fname, ftype_str = name_and_type
+            if fname.startswith('"') and fname.endswith('"'):
+                fname = fname[1:-1].replace('""', '"')
             ftype = _duckdb_type_to_ducklake(ftype_str, field_id_counter)
             fid = _next_id(field_id_counter)
             fields.append(NestedField(field_id=fid, name=fname, field_type=ftype))
@@ -163,25 +166,29 @@ def _next_id(counter: list[int] | None) -> int:
     return val
 
 
-def _split_top_level(s: str) -> list[str]:
-    """Split a string by commas, respecting parentheses and bracket nesting."""
+def _split_top_level(s: str, separator: str = ",", maxsplit: int = -1) -> list[str]:
+    """Split outside nested types and double-quoted field names."""
     parts: list[str] = []
     depth = 0
-    current: list[str] = []
-    for ch in s:
-        if ch in ("(", "["):
+    quoted = False
+    start = 0
+    for i, ch in enumerate(s):
+        if ch == '"':
+            # An escaped quote ("") toggles twice, leaving the state unchanged.
+            quoted = not quoted
+        elif quoted:
+            continue
+        elif ch in ("(", "["):
             depth += 1
-            current.append(ch)
         elif ch in (")", "]"):
             depth -= 1
-            current.append(ch)
-        elif ch == "," and depth == 0:
-            parts.append("".join(current))
-            current = []
-        else:
-            current.append(ch)
-    if current:
-        parts.append("".join(current))
+        elif ch == separator and depth == 0:
+            parts.append(s[start:i])
+            start = i + 1
+            if len(parts) == maxsplit:
+                break
+    if start < len(s):
+        parts.append(s[start:])
     return parts
 
 
@@ -633,12 +640,25 @@ class Catalog:
         result: pa.Table = self._conn.sql(f"SELECT * FROM {cat}.options()").to_arrow_table()
         return result
 
+    def snapshot_ids(self) -> list[int]:
+        """List all catalog-level snapshot IDs in ascending order."""
+        meta_schema = quote_identifier(f"__ducklake_metadata_{self._name}")
+        try:
+            rows = self.fetchall(f"SELECT snapshot_id FROM {meta_schema}.ducklake_snapshot ORDER BY snapshot_id")
+        except (duckdb.CatalogException, duckdb.BinderException):
+            return []
+        return [int(row[0]) for row in rows]
+
     # -- Transaction ---------------------------------------------------------
 
     def begin_transaction(self) -> Transaction:
         """Begin a multi-operation transaction.
 
         All table operations within the transaction are committed atomically.
+
+        Raises:
+            TransactionAlreadyActiveError: If a transaction is already open on
+                this catalog's connection (transactions do not nest).
         """
         from pyducklake.transaction import Transaction
 

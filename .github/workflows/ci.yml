@@ -46,7 +46,7 @@ jobs:
       - run: uv sync --frozen
       - run: uv run python -m pytest tests/ --ignore=tests/integration -q --tb=short --cov=pyducklake --cov-report=xml
       - if: matrix.python-version == '3.12'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: coverage.xml
           # Required for uploads from main (Codecov treats it as protected); fork PRs fall back to tokenless.

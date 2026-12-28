@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 import tempfile
+from decimal import Decimal
 from typing import Any
 
 import duckdb
@@ -903,6 +905,19 @@ boolean_expressions: st.SearchStrategy[BooleanExpression] = st.recursive(
 
 
 class TestExpressionAlgebra:
+    @given(
+        value=st.one_of(
+            st.times(),
+            st.binary(),
+            st.decimals(allow_nan=False, allow_infinity=False),
+            st.floats(),
+        )
+    )
+    def test_typed_filter_matches_bound_value(self, value: datetime.time | bytes | Decimal | float) -> None:
+        sql = EqualTo("x", value).to_sql()
+        with duckdb.connect() as conn:
+            assert conn.execute(f"SELECT {sql} FROM (SELECT ? AS x)", [value]).fetchone() == (True,)
+
     @given(expr=boolean_expressions)
     @settings(max_examples=100)
     def test_double_negation_elimination(self, expr: BooleanExpression) -> None:

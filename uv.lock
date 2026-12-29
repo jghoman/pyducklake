@@ -1271,7 +1271,7 @@ wheels = [
 
 [[package]]
 name = "pyducklake"
-version = "1.0.20"
+version = "1.0.21"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -1325,7 +1325,7 @@ requires-dist = [
     { name = "pandas", marker = "extra == 'pandas'", specifier = ">=2.0" },
     { name = "polars", marker = "extra == 'all'", specifier = ">=0.20" },
     { name = "polars", marker = "extra == 'polars'", specifier = ">=0.20" },
-    { name = "pyarrow", specifier = ">=18.0,<27" },
+    { name = "pyarrow", specifier = ">=18.0,<28" },
     { name = "ray", extras = ["data"], marker = "extra == 'all'", specifier = ">=2.55.1" },
     { name = "ray", extras = ["data"], marker = "extra == 'ray'", specifier = ">=2.55.1" },
 ]

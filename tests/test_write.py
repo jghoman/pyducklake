@@ -210,6 +210,41 @@ def _rows(table: Table) -> list[tuple[object, ...]]:
     return sorted(rows, key=lambda row: str(row))
 
 
+@pytest.mark.parametrize("operation", ["append", "reader", "iterator", "overwrite"])
+@pytest.mark.parametrize("sorted_table", [False, True])
+def test_write_maps_reordered_columns_by_name(table: Table, operation: str, sorted_table: bool) -> None:
+    """Swapping the two integer columns must not swap their values (#153)."""
+    if sorted_table:
+        table.update_sort_order().add_field("id").commit()
+    data = _make_arrow_table([2, 1], ["bob", "alice"], [20, 10])
+    source = data.select(["value", "name", "id"]).rename_columns(["VALUE", "name", "Id"])
+    if operation == "append":
+        table.append(source)
+    elif operation == "reader":
+        table.append_batches(source.to_reader(max_chunksize=1))
+    elif operation == "iterator":
+        table.append_batches(iter(source.to_batches(max_chunksize=1)), schema=source.schema)
+    else:
+        table.append(_make_arrow_table([3], ["old"], [30]))
+        table.overwrite(source)
+    assert _rows(table) == [(1, "alice", 10), (2, "bob", 20)]
+
+
+def test_append_uses_live_column_names_after_rename(catalog: Catalog, table: Table) -> None:
+    catalog.connection.execute(f'ALTER TABLE {table.fully_qualified_name} RENAME COLUMN value TO "the ""score"""')
+    table.append(pa.table({'the "score"': [42], "name": ["alice"], "id": [1]}))
+    assert table.scan().to_arrow().to_pylist() == [{"id": 1, "name": "alice", 'the "score"': 42}]
+
+
+def test_append_batches_rejects_duplicate_names_before_reading(table: Table) -> None:
+    source = _make_arrow_table([1], ["alice"], [10]).rename_columns(["id", "name", "ID"])
+    reader = source.to_reader()
+    with pytest.raises(duckdb.BinderException, match="duplicate.*'ID'"):
+        table.append_batches(reader)
+    assert reader.read_next_batch().equals(source.to_batches()[0])
+    assert table.scan().count() == 0
+
+
 @pytest.mark.parametrize("filter_name", list(_OVERWRITE_FILTERS))
 @pytest.mark.parametrize("source_name", list(_FAILING_SOURCES))
 def test_overwrite_failed_insert_leaves_table_unchanged(table: Table, source_name: str, filter_name: str) -> None:
@@ -359,8 +394,6 @@ _BINDER_FAILURES: dict[str, pa.Table] = {
         }
     ),
     "missing-column": pa.table({"id": pa.array([9], type=pa.int32()), "name": ["x"]}),
-    # Columns map by position, so a wrong name only fails where it is referenced:
-    # the ORDER BY of a sorted table.
     "wrong-column-name": pa.table(
         {"id": pa.array([9], type=pa.int32()), "nm": ["x"], "value": pa.array([1], type=pa.int32())}
     ),
@@ -371,6 +404,7 @@ _BINDER_CASES = [
     ("extra-column", True),
     ("missing-column", False),
     ("missing-column", True),
+    ("wrong-column-name", False),
     ("wrong-column-name", True),
 ]
 
@@ -574,7 +608,6 @@ def test_append_wrong_column_count_raises(table: Table) -> None:
         table.append(bad_df)
 
 
-@pytest.mark.xfail(reason="DuckDB INSERT uses positional column matching", strict=True)
 def test_append_wrong_column_names_raises(table: Table) -> None:
     bad_df = pa.table(
         {
@@ -583,8 +616,9 @@ def test_append_wrong_column_names_raises(table: Table) -> None:
             "value": pa.array([10], type=pa.int32()),
         }
     )
-    table.append(bad_df)
-    pytest.fail("Expected DuckDB to reject mismatched column names")
+    with pytest.raises(duckdb.BinderException, match="not in table.*'wrong_name'"):
+        table.append(bad_df)
+    assert table.scan().count() == 0
 
 
 def test_append_empty_table_succeeds(table: Table) -> None:

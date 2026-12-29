@@ -591,13 +591,26 @@ class Table:
             return None
         return ", ".join(f.to_sql() for f in sort.fields)
 
+    def _insert_sql(self, source: str, schema: pa.Schema) -> str:
+        """Bind the Arrow schema before DuckDB can rename duplicate source columns."""
+        from pyducklake.catalog import quote_identifier
+
+        columns = self._resolve_source_columns(list(schema.names), list(self._live_column_types()), upsert=False)
+        targets = ", ".join(quote_identifier(col) for col in columns.values())
+        projection = ", ".join(quote_identifier(col) for col in columns)
+        sql = f"INSERT INTO {self.fully_qualified_name} ({targets}) SELECT {projection} FROM {source}"
+        order = self._sort_order_clause()
+        return f"{sql} ORDER BY {order}" if order else sql
+
     def append(self, df: ArrowCompatible) -> None:
         """Append data to the table.
 
         Accepts ``pyarrow.Table`` or any object implementing the Arrow
         PyCapsule interface (``__arrow_c_stream__``).
 
-        If the table has a sort order, data is sorted before insertion.
+        Supply each table column exactly once, in any order. Names match
+        ignoring ASCII case. If the table has a sort order, data is sorted
+        before insertion.
 
         Examples:
 
@@ -615,18 +628,14 @@ class Table:
         ```
         """
         arrow_table = self._to_arrow_table(df)
-        order = self._sort_order_clause()
+        insert_sql = self._insert_sql("_pyducklake_tmp_append", arrow_table.schema)
         conn = self._catalog.connection
         conn.register("_pyducklake_tmp_append", arrow_table)
         profile_session = None
         append_succeeded = False
         try:
-            fqn = self.fully_qualified_name
             profile_session = self._catalog.append_profiler.start(conn)
-            if order:
-                conn.execute(f"INSERT INTO {fqn} SELECT * FROM _pyducklake_tmp_append ORDER BY {order}")
-            else:
-                conn.execute(f"INSERT INTO {fqn} SELECT * FROM _pyducklake_tmp_append")
+            conn.execute(insert_sql)
             append_succeeded = True
         finally:
             if profile_session is not None and append_succeeded:
@@ -648,7 +657,8 @@ class Table:
         """Append data from a stream of record batches.
 
         Memory-efficient alternative to :meth:`append` — processes batches
-        without materializing the full dataset in memory.
+        without materializing the full dataset in memory. The reader's schema
+        must match the table columns by name as in :meth:`append`.
 
         Args:
             batches: RecordBatchReader or iterator of RecordBatch.
@@ -661,15 +671,11 @@ class Table:
                 raise ValueError("schema is required when passing an iterator of RecordBatch")
             reader = pa.RecordBatchReader.from_batches(schema, batches)
 
-        order = self._sort_order_clause()
+        insert_sql = self._insert_sql("_pyducklake_tmp_batches", reader.schema)
         conn = self._catalog.connection
         conn.register("_pyducklake_tmp_batches", reader)
         try:
-            fqn = self.fully_qualified_name
-            if order:
-                conn.execute(f"INSERT INTO {fqn} SELECT * FROM _pyducklake_tmp_batches ORDER BY {order}")
-            else:
-                conn.execute(f"INSERT INTO {fqn} SELECT * FROM _pyducklake_tmp_batches")
+            conn.execute(insert_sql)
         finally:
             conn.unregister("_pyducklake_tmp_batches")
 
@@ -684,7 +690,8 @@ class Table:
         PyCapsule interface (``__arrow_c_stream__``).
 
         If overwrite_filter is AlwaysTrue or not provided, truncates and inserts.
-        Otherwise, deletes matching rows then inserts.
+        Otherwise, deletes matching rows then inserts. Source columns must
+        match the table columns by name as in :meth:`append`.
 
         Atomic: outside a transaction, the DELETE and INSERT run in one
         transaction of their own (one snapshot; none when nothing is deleted
@@ -707,7 +714,7 @@ class Table:
         in either case.
         """
         arrow_table = self._to_arrow_table(df)
-        order = self._sort_order_clause()
+        insert_sql = self._insert_sql("_pyducklake_tmp_overwrite", arrow_table.schema)
         conn = self._catalog.connection
         conn.register("_pyducklake_tmp_overwrite", arrow_table)
         try:
@@ -719,9 +726,6 @@ class Table:
                 where = overwrite_filter.to_sql()
 
             fqn = self.fully_qualified_name
-            insert_sql = f"INSERT INTO {fqn} SELECT * FROM _pyducklake_tmp_overwrite"
-            if order:
-                insert_sql += f" ORDER BY {order}"
             # Binder errors do not abort an enclosing transaction, so one raised
             # by the INSERT after the DELETE would let a caller commit the DELETE
             # alone.  EXPLAIN binds the INSERT without running it.
@@ -900,20 +904,11 @@ class Table:
                 f"duplicated keys (up to 5): {shown}"
             )
 
-    def _resolve_upsert_columns(
-        self, source_cols: list[str], join_cols: tuple[str, ...] | list[str], table_cols: list[str]
-    ) -> tuple[dict[str, str], list[str]]:
-        """Match source and join columns to the table's current columns, given in table order.
-
-        Returns the source-to-table column name mapping, in table column order,
-        and the join columns spelled as in the table. Raises ValueError unless
-        the source has exactly the table's columns and join_cols is a non-empty
-        list of distinct table columns.
-        """
-        fqn = self.fully_qualified_name
-        if not join_cols:
-            raise ValueError("join_cols must not be empty")
-
+    def _resolve_source_columns(self, source_cols: list[str], table_cols: list[str], *, upsert: bool) -> dict[str, str]:
+        """Match each source column to its live table name, in table order."""
+        # Preserve the error types callers get for a mismatched source schema.
+        operation = "upsert" if upsert else "insert"
+        error = ValueError if upsert else duckdb.BinderException
         source_by_key: dict[str, str] = {}
         duplicates: list[str] = []
         for col in source_cols:
@@ -923,17 +918,27 @@ class Table:
             else:
                 source_by_key[key] = col
         if duplicates:
-            raise ValueError(f"upsert source has duplicate columns (ignoring ASCII case): {duplicates}")
+            raise error(f"{operation} source has duplicate columns (ignoring ASCII case): {duplicates}")
 
         table_by_key = {_fold_identifier_case(col): col for col in table_cols}
         missing = [col for col in table_cols if _fold_identifier_case(col) not in source_by_key]
         extra = [col for col in source_cols if _fold_identifier_case(col) not in table_by_key]
         if missing or extra:
-            raise ValueError(
-                f"upsert source columns must match the columns of {fqn}: "
+            raise error(
+                f"{operation} source columns must match the columns of {self.fully_qualified_name}: "
                 f"missing from source: {missing}; not in table: {extra}"
             )
+        return {source_by_key[_fold_identifier_case(col)]: col for col in table_cols}
 
+    def _resolve_upsert_columns(
+        self, source_cols: list[str], join_cols: tuple[str, ...] | list[str], table_cols: list[str]
+    ) -> tuple[dict[str, str], list[str]]:
+        """Resolve source columns and non-empty, distinct join columns to live table names."""
+        fqn = self.fully_qualified_name
+        if not join_cols:
+            raise ValueError("join_cols must not be empty")
+        source_to_table = self._resolve_source_columns(source_cols, table_cols, upsert=True)
+        table_by_key = {_fold_identifier_case(col): col for col in table_cols}
         unknown_keys = [col for col in join_cols if _fold_identifier_case(col) not in table_by_key]
         if unknown_keys:
             raise ValueError(f"join_cols not in table {fqn}: {unknown_keys}")
@@ -948,7 +953,6 @@ class Table:
         if duplicate_keys:
             raise ValueError(f"duplicate join_cols (ignoring ASCII case): {duplicate_keys}")
 
-        source_to_table = {source_by_key[_fold_identifier_case(col)]: col for col in table_cols}
         return source_to_table, key_cols
 
     def _live_column_types(self) -> dict[str, str]:

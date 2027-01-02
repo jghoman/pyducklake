@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import duckdb
 import pyarrow as pa
 import pytest
 
@@ -138,11 +139,52 @@ def test_drop_not_null(catalog: Catalog) -> None:
 
 
 def test_chained_operations(table: Table) -> None:
+    before = len(table.snapshots())
     (table.update_schema().add_column("score", IntegerType()).rename_column("name", "full_name").commit())
+    assert len(table.snapshots()) == before + 1
     cols = table.schema.column_names()
     assert "score" in cols
     assert "full_name" in cols
     assert "name" not in cols
+
+
+def test_failed_schema_update_rolls_back_and_refreshes(table: Table) -> None:
+    other = table.catalog.load_table("evo_tbl")
+    other.update_schema().add_column("other", StringType()).commit()
+    before = len(table.snapshots())
+    update = table.update_schema().add_column("score", IntegerType()).rename_column("missing", "renamed")
+
+    with pytest.raises(duckdb.CatalogException, match="missing"):
+        update.commit()
+
+    assert other.refresh().schema.column_names() == ["id", "name", "other"]
+    assert table.schema.column_names() == other.schema.column_names()
+    assert len(table.snapshots()) == before
+    # The same builder can retry all changes once the missing column exists.
+    other.update_schema().add_column("missing", StringType()).commit()
+    update.commit()
+    assert table.schema.column_names() == ["id", "name", "other", "renamed", "score"]
+
+
+def test_failed_schema_update_in_caller_transaction_keeps_original_error(table: Table) -> None:
+    txn = table.catalog.begin_transaction()
+    with pytest.raises(duckdb.CatalogException, match="missing") as error:
+        table.update_schema().add_column("score", IntegerType()).rename_column("missing", "renamed").commit()
+    assert any("rolled back" in note for note in getattr(error.value, "__notes__", []))
+    txn.rollback()
+    assert table.refresh().schema.column_names() == ["id", "name"]
+
+
+def test_failed_schema_update_keeps_original_error_when_refresh_fails(
+    table: Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_refresh() -> Table:
+        raise duckdb.TransactionException("transaction is aborted")
+
+    monkeypatch.setattr(table, "refresh", fail_refresh)
+    with pytest.raises(duckdb.CatalogException, match="missing") as error:
+        table.update_schema().add_column("score", IntegerType()).rename_column("missing", "renamed").commit()
+    assert any("Refreshing the table schema also failed" in note for note in getattr(error.value, "__notes__", []))
 
 
 # -- Context manager -----------------------------------------------------------

@@ -175,6 +175,18 @@ def test_failed_schema_update_in_caller_transaction_keeps_original_error(table: 
     assert table.refresh().schema.column_names() == ["id", "name"]
 
 
+def test_failed_schema_update_keeps_original_error_when_refresh_fails(
+    table: Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_refresh() -> Table:
+        raise duckdb.TransactionException("transaction is aborted")
+
+    monkeypatch.setattr(table, "refresh", fail_refresh)
+    with pytest.raises(duckdb.CatalogException, match="missing") as error:
+        table.update_schema().add_column("score", IntegerType()).rename_column("missing", "renamed").commit()
+    assert any("Refreshing the table schema also failed" in note for note in getattr(error.value, "__notes__", []))
+
+
 # -- Context manager -----------------------------------------------------------
 
 

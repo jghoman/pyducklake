@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -64,12 +65,39 @@ def test_add_multiple_files(simple_table: Table, tmp_path: Path) -> None:
     tbl2 = _int_table({"id": [3, 4], "name": ["carol", "dave"]})
     path1 = _write_parquet(tmp_path / "data1.parquet", tbl1)
     path2 = _write_parquet(tmp_path / "data2.parquet", tbl2)
+    before = len(simple_table.snapshots())
 
     simple_table.add_files([path1, path2])
 
+    assert len(simple_table.snapshots()) == before + 1
     result = simple_table.scan().to_arrow()
     assert result.num_rows == 4
     assert set(result.column("id").to_pylist()) == {1, 2, 3, 4}
+
+
+def test_add_files_rolls_back_on_later_failure(simple_table: Table, tmp_path: Path) -> None:
+    simple_table.append(_int_table({"id": [1], "name": ["existing"]}))
+    good = _write_parquet(tmp_path / "good.parquet", _int_table({"id": [2], "name": ["new"]}))
+    missing = tmp_path / "missing.parquet"
+    before = len(simple_table.snapshots())
+
+    with pytest.raises(duckdb.IOException, match="missing.parquet"):
+        simple_table.add_files([good, str(missing)])
+
+    assert simple_table.scan().to_arrow().column("id").to_pylist() == [1]
+    assert len(simple_table.snapshots()) == before
+    _write_parquet(missing, _int_table({"id": [3], "name": ["retry"]}))
+    simple_table.add_files([good, str(missing)])
+    assert sorted(simple_table.scan().to_arrow().column("id").to_pylist()) == [1, 2, 3]
+
+
+def test_add_files_joins_caller_transaction(simple_table: Table, tmp_path: Path) -> None:
+    paths = [_write_parquet(tmp_path / f"{i}.parquet", _int_table({"id": [i], "name": ["new"]})) for i in (1, 2)]
+    txn = simple_table.catalog.begin_transaction()
+    simple_table.add_files(paths)
+    assert simple_table.scan().count() == 2
+    txn.rollback()
+    assert simple_table.scan().count() == 0
 
 
 def test_add_files_string_path(simple_table: Table, tmp_path: Path) -> None:

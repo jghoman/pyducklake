@@ -5,6 +5,7 @@ from __future__ import annotations
 import operator
 import string
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, SupportsIndex, runtime_checkable
@@ -542,6 +543,8 @@ class Table:
                 that aren't in the table are silently ignored.
 
         The files must be valid Parquet files with a compatible schema.
+        Multiple files are registered in a single transaction. If a transaction
+        is already open, this joins it; roll it back if registration fails.
         """
         from pyducklake.catalog import escape_string_literal
 
@@ -562,11 +565,11 @@ class Table:
 
         esc_cat = escape_string_literal(catalog_name)
         esc_tbl = escape_string_literal(table_name)
-        for path in file_paths:
-            esc_path = escape_string_literal(path)
-            self._catalog.connection.execute(
-                f"CALL ducklake_add_data_files('{esc_cat}', '{esc_tbl}', '{esc_path}'{opts})"
-            )
+        conn = self._catalog.connection
+        with join_or_begin_transaction(conn) if len(file_paths) > 1 else nullcontext():
+            for path in file_paths:
+                esc_path = escape_string_literal(path)
+                conn.execute(f"CALL ducklake_add_data_files('{esc_cat}', '{esc_tbl}', '{esc_path}'{opts})")
 
     # -- Write -----------------------------------------------------------------
 
